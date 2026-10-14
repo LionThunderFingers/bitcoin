@@ -29,12 +29,15 @@ from test_framework.wallet import MiniWallet
 class DeadBranchTest(BitcoinTestFramework):
     def set_test_params(self):
         self.num_nodes = 5
+        # These spends are synthetic scripts (data in a branch, then OP_1, no signature), not known script
+        # shapes, and this test is about the dead-branch count: leave the shape check out of it.
+        knots = ["-corepolicy=0", "-rejectunknownscripts=0"]
         self.extra_args = [
             [],  # the framework passes -corepolicy, which accepts non-standard carriers
-            ["-corepolicy=0"],  # the Knots default
-            ["-corepolicy=0", "-rejectdeadbranches=0"],
-            ["-corepolicy=0", "-acceptnonstddatacarrier=1"],
-            ["-corepolicy=0", "-acceptnonstddatacarrier=1", "-rejectdeadbranches=0"],
+            knots,  # the Knots default
+            knots + ["-rejectdeadbranches=0"],
+            knots + ["-acceptnonstddatacarrier=1"],
+            knots + ["-acceptnonstddatacarrier=1", "-rejectdeadbranches=0"],
         ]
 
     def spend(self, witness_script):
