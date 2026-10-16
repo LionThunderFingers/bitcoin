@@ -2,12 +2,17 @@
 // Distributed under the MIT software license, see the accompanying
 // file COPYING or http://www.opensource.org/licenses/mit-license.php.
 
+#include <addresstype.h>
+#include <coins.h>
+#include <consensus/amount.h>
 #include <core_io.h>
 #include <crypto/ripemd160.h>
 #include <crypto/sha256.h>
 #include <hash.h>
 #include <policy/executed_data.h>
 #include <policy/policy.h>
+#include <policy/settings.h>
+#include <primitives/transaction.h>
 #include <script/interpreter.h>
 #include <script/script.h>
 #include <test/util/random.h>
@@ -16,6 +21,7 @@
 #include <boost/test/unit_test.hpp>
 
 #include <algorithm>
+#include <chrono>
 #include <string>
 #include <vector>
 
@@ -129,6 +135,52 @@ size_t FindSource(const Ledger& l, ExecutedDataTracer::SourceKind kind, uint32_t
     }
     BOOST_FAIL("no such source");
     return 0;
+}
+
+//! What the policy path adds for one input of a spend, with the tracer's trace of it (or none).
+struct Charged {
+    size_t static_counted;
+    ExecutedDataCharge extra;
+};
+Charged ChargeSpend(const CScript& script_sig, const CScript& spk, const CScriptWitness& witness, bool traced = true)
+{
+    const Traced t = TraceSpend(script_sig, spk, witness);
+    BOOST_REQUIRE_MESSAGE(t.ok, ScriptErrorString(t.err));
+    BOOST_REQUIRE_MESSAGE(!t.ledger.failed, t.ledger.fail_reason);
+    CTxIn txin;
+    txin.scriptSig = script_sig;
+    txin.scriptWitness = witness;
+    const CScript script{GetScriptForTransactionInput(spk, txin).first};
+    DatacarrierRanges ranges;
+    const auto dcb = script.DatacarrierBytes(0, &witness, /*dead_branches=*/::g_reject_dead_branches, /*verified_keys=*/nullptr, /*reached_normal_return=*/nullptr, &ranges);
+    InputTrace trace;
+    trace.status = InputTrace::Status::TRACED;
+    trace.ledger = t.ledger;
+    return {dcb.second, ExecutedDataBytes(txin, spk, traced ? &trace : nullptr, ranges, dcb.second)};
+}
+//! <c> (<c> ADD)* then 2DUP EQUALVERIFY, repeated: one constant made of many pushes, and many locks on it.
+//! The witness value the locks compare with is returned in value.
+CScript ManyConstantLocks(size_t constants, size_t locks, valtype& value)
+{
+    const valtype unit{0x11}; // 17: the smallest one-byte push that is minimal as a push
+    CScript script;
+    script << unit;
+    int64_t sum{17};
+    for (size_t i = 1; i < constants; ++i) {
+        script << unit << OP_ADD;
+        sum += 17;
+    }
+    for (size_t i = 0; i < locks; ++i) script << OP_2DUP << OP_EQUALVERIFY;
+    value = CScriptNum(sum).getvch();
+    return script;
+}
+
+CScriptWitness Wit(std::vector<valtype> items, const CScript& script)
+{
+    CScriptWitness w;
+    w.stack = std::move(items);
+    w.stack.emplace_back(script.begin(), script.end());
+    return w;
 }
 } // namespace
 
@@ -355,6 +407,47 @@ BOOST_AUTO_TEST_CASE(same_source_in_several_locks_counts_once)
     BOOST_CHECK_EQUAL(t.ledger.lock_slots_used, 1U);
 }
 
+BOOST_AUTO_TEST_CASE(many_locks_sharing_many_constants_dedup_is_cheap)
+{
+    // The worst case for merging the constants of the lock records of one source: a constant accumulated from
+    // hundreds of pushes, compared with the same witness value again and again, so every record carries every
+    // constant. A P2WSH script is held down by the 201 opcode limit; a tapscript has no such limit, so a
+    // script of a few thousand bytes can hold thousands of records each naming thousands of constants.
+    auto measure = [&](bool tap, size_t constants, size_t locks) {
+        valtype value;
+        const CScript script{ManyConstantLocks(constants, locks, value)};
+        const auto start{std::chrono::steady_clock::now()};
+        const Traced t{tap ? TraceTap(script, {value}) : TraceWsh(script, {value})};
+        const auto ms{std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start).count()};
+        REQUIRE_TRACED(t);
+        BOOST_TEST_MESSAGE("shape tap=" << tap << " constants=" << constants << " locks=" << locks
+                                        << " script=" << script.size() << " sources=" << t.ledger.sources.size()
+                                        << " total=" << t.ledger.TotalDataBytes()
+                                        << " lock_slots_used=" << t.ledger.lock_slots_used
+                                        << " small_credit_used=" << t.ledger.small_credit_used
+                                        << " ms=" << ms);
+        // The timing is a coarse guard against a quadratic creeping back in, loose enough for a slow machine.
+        // The pinned ledger values checked by the caller are the real assertion.
+        BOOST_CHECK_LT(ms, 2000);
+        return t.ledger;
+    };
+    // A P2WSH shape: 133 OP_ADDs and 33 locks fill the 201 opcode limit. 134 one-byte constants and a
+    // two-byte witness value, of which the small-value budget credits 64 bytes.
+    const Ledger wsh{measure(false, 134, 33)};
+    BOOST_CHECK_EQUAL(wsh.sources.size(), 135U);
+    BOOST_CHECK_EQUAL(wsh.TotalDataBytes(), 134U + 2U - ExecutedDataTracer::SMALL_CREDIT_BUDGET);
+    BOOST_CHECK_EQUAL(wsh.lock_slots_used, 0U);
+    BOOST_CHECK_EQUAL(wsh.small_credit_used, ExecutedDataTracer::SMALL_CREDIT_BUDGET);
+
+    // The tapscript shape, 9999 bytes: 1667 records of 2222 constants each. Same accounting, and the
+    // merge must not cost a scan of the group per constant of every record.
+    const Ledger tap{measure(true, 2222, 1667)};
+    BOOST_CHECK_EQUAL(tap.sources.size(), 2223U);
+    BOOST_CHECK_EQUAL(tap.TotalDataBytes(), 2222U + 3U - ExecutedDataTracer::SMALL_CREDIT_BUDGET);
+    BOOST_CHECK_EQUAL(tap.lock_slots_used, 0U);
+    BOOST_CHECK_EQUAL(tap.small_credit_used, ExecutedDataTracer::SMALL_CREDIT_BUDGET);
+}
+
 BOOST_AUTO_TEST_CASE(small_lock_is_exempt)
 {
     const valtype c{1, 2, 3, 4};
@@ -565,12 +658,12 @@ BOOST_AUTO_TEST_CASE(tapscript_unsigned_keys_are_key_budget_not_data)
 
 BOOST_AUTO_TEST_CASE(unsigned_witness_supplied_key_pays_the_difference)
 {
-    // pk_h with an empty signature: the key is hashed against the program (32 bytes credit), the rest is data.
+    // pk_h with an empty signature: the key is named by its hash, which takes the whole key out of the data.
     const valtype pk{Key(1)};
     const CScript script = CScript() << OP_DUP << OP_HASH160 << Hash160(pk) << OP_EQUALVERIFY << OP_CHECKSIG;
     const auto t = TraceWsh(script, {{}, pk});
     REQUIRE_TRACED(t);
-    BOOST_CHECK_EQUAL(t.ledger.TotalDataBytes(), 1U);
+    BOOST_CHECK_EQUAL(t.ledger.TotalDataBytes(), 0U);
     const auto signed_spend = TraceWsh(script, {Sig(), pk});
     REQUIRE_TRACED(signed_spend);
     BOOST_CHECK_EQUAL(signed_spend.ledger.TotalDataBytes(), 0U);
@@ -596,6 +689,327 @@ BOOST_AUTO_TEST_CASE(small_credit_budget_is_bounded)
     REQUIRE_TRACED(t);
     BOOST_CHECK_EQUAL(t.ledger.small_credit_used, ExecutedDataTracer::SMALL_CREDIT_BUDGET);
     BOOST_CHECK_EQUAL(t.ledger.TotalDataBytes(), 40U * 4 - ExecutedDataTracer::SMALL_CREDIT_BUDGET);
+}
+
+// ---- the charge one input gets, with the static rules and this accounting sharing one ledger ------
+
+BOOST_AUTO_TEST_CASE(accounting_tail_garbage_is_charged_with_its_push)
+{
+    const CScript script = CScript() << OP_1 << Bytes(256, 7) << Key(1) << OP_2 << OP_CHECKMULTISIG;
+    const auto c = ChargeSpend(CScript(), Wsh(script), Wit({{}, Sig()}, script));
+    BOOST_CHECK_EQUAL(c.static_counted, 0U);
+    BOOST_CHECK_EQUAL(c.extra.bytes, 256U + 3U); // the data and the PUSHDATA2 opcode and length
+    BOOST_CHECK(!c.extra.untraceable && !c.extra.conservative);
+}
+
+BOOST_AUTO_TEST_CASE(accounting_envelope_is_counted_once)
+{
+    // OP_FALSE OP_IF <data> OP_ENDIF is counted whole by the static rule; the push inside it never runs.
+    const CScript script = CScript() << OP_FALSE << OP_IF << Bytes(200, 7) << OP_ENDIF << Key(1) << OP_CHECKSIG;
+    const auto c = ChargeSpend(CScript(), Wsh(script), Wit({Sig()}, script));
+    BOOST_CHECK_GT(c.static_counted, 200U);
+    BOOST_CHECK_EQUAL(c.extra.bytes, 0U);
+}
+
+BOOST_AUTO_TEST_CASE(accounting_drop_run_is_counted_once_and_covered)
+{
+    // <data> OP_DROP, and a run of pushes dropped together: the static rule counts them, and so must this
+    // accounting (the assertion that it covers them), without adding them a second time.
+    const CScript one = CScript() << Bytes(200, 7) << OP_DROP << Key(1) << OP_CHECKSIG;
+    const auto c1 = ChargeSpend(CScript(), Wsh(one), Wit({Sig()}, one));
+    BOOST_CHECK_GT(c1.static_counted, 200U);
+    BOOST_CHECK_GE(c1.extra.total, c1.static_counted);
+    BOOST_CHECK_EQUAL(c1.extra.bytes, 0U);
+
+    const CScript run = CScript() << Bytes(100, 1) << Bytes(100, 2) << OP_2DROP << Key(1) << OP_CHECKSIG;
+    const auto c2 = ChargeSpend(CScript(), Wsh(run), Wit({Sig()}, run));
+    BOOST_CHECK_GT(c2.static_counted, 200U);
+    BOOST_CHECK_GE(c2.extra.total, c2.static_counted);
+    BOOST_CHECK_EQUAL(c2.extra.bytes, 0U);
+}
+
+BOOST_AUTO_TEST_CASE(accounting_dropped_witness_items_are_charged)
+{
+    // 18 items of 80 bytes dropped at the front, which the static rules cannot see.
+    CScript script;
+    for (int i = 0; i < 9; ++i) script << OP_2DROP;
+    script << Key(1) << OP_CHECKSIG;
+    std::vector<valtype> items{Sig()};
+    for (int i = 0; i < 18; ++i) items.push_back(Bytes(80, static_cast<unsigned char>(i)));
+    const auto c = ChargeSpend(CScript(), Wsh(script), Wit(items, script));
+    BOOST_CHECK_EQUAL(c.extra.bytes, 18U * 80U);
+}
+
+BOOST_AUTO_TEST_CASE(accounting_untaken_branch_data)
+{
+    // A witness-chosen branch that does not run: its push is data in full, opcode and length included.
+    const CScript script = CScript() << OP_IF << Bytes(100, 7) << OP_SHA256 << OP_DROP << OP_ENDIF << Key(1) << OP_CHECKSIG;
+    const auto c = ChargeSpend(CScript(), Wsh(script), Wit({Sig(), {}}, script));
+    BOOST_CHECK_EQUAL(c.extra.bytes, 102U); // 100 bytes, PUSHDATA1 and its length
+}
+
+BOOST_AUTO_TEST_CASE(accounting_untaken_hash_slots_three_free_fourth_charged)
+{
+    for (const int slots : {3, 4}) {
+        CScript script = CScript() << OP_IF;
+        for (int i = 0; i < slots; ++i) script << OP_HASH160 << Bytes(20, static_cast<unsigned char>(i)) << OP_EQUALVERIFY;
+        script << OP_ENDIF << Key(1) << OP_CHECKSIG;
+        const auto c = ChargeSpend(CScript(), Wsh(script), Wit({Sig(), {}}, script));
+        BOOST_CHECK_EQUAL(c.extra.bytes, slots == 3 ? 0U : 21U);
+    }
+}
+
+BOOST_AUTO_TEST_CASE(accounting_untaken_keys_and_numbers_are_free)
+{
+    // The unproven-key budget owns untaken keys; small minimal numbers are free.
+    const CScript script = CScript() << OP_IF << Key(2) << XKey(3) << OP_CHECKSIG << Bytes(5, 1) << OP_DROP << OP_ENDIF << Key(1) << OP_CHECKSIG;
+    const auto c = ChargeSpend(CScript(), Wsh(script), Wit({Sig(), {}}, script));
+    BOOST_CHECK_EQUAL(c.extra.bytes, 0U);
+}
+
+BOOST_AUTO_TEST_CASE(accounting_not_followed_is_charged_conservatively)
+{
+    // A preimage and a signature: the signature-shaped item is free, the preimage is data.
+    const valtype preimage{Bytes(32, 9)};
+    const CScript script = CScript() << OP_SHA256 << Sha256(preimage) << OP_EQUAL;
+    const CScriptWitness w{Wit({preimage}, script)};
+    const auto traced = ChargeSpend(CScript(), Wsh(script), w);
+    BOOST_CHECK_EQUAL(traced.extra.bytes, 0U); // credited by its lock
+    const auto untraced = ChargeSpend(CScript(), Wsh(script), w, /*traced=*/false);
+    BOOST_CHECK(untraced.extra.conservative);
+    BOOST_CHECK_EQUAL(untraced.extra.bytes, 32U);
+
+    CScriptWitness sig_like;
+    sig_like.stack = {Bytes(70, 1), Bytes(64, 2), Bytes(63, 3), {}, valtype(script.begin(), script.end())};
+    CTxIn txin;
+    txin.scriptWitness = sig_like;
+    const auto none = ExecutedDataBytes(txin, Wsh(script), nullptr, DatacarrierRanges{}, 0);
+    BOOST_CHECK(none.conservative);
+    BOOST_CHECK_EQUAL(none.bytes, 63U); // the script is code, 64 and 70 byte items look like signatures
+}
+
+BOOST_AUTO_TEST_CASE(accounting_conservative_charge_per_script_type)
+{
+    CTxIn txin;
+    // P2WPKH: nothing is charged, its key and signature are implied by the output.
+    txin.scriptWitness.stack = {Bytes(71, 1), Key(1)};
+    BOOST_CHECK_EQUAL(ExecutedDataBytes(txin, CScript() << OP_0 << Hash160(Key(1)), nullptr, DatacarrierRanges{}, 0).bytes, 0U);
+    // P2PKH likewise.
+    CTxIn legacy;
+    legacy.scriptSig = CScript() << Bytes(71, 1) << Key(1);
+    BOOST_CHECK_EQUAL(ExecutedDataBytes(legacy, CScript() << OP_DUP << OP_HASH160 << Hash160(Key(1)) << OP_EQUALVERIFY << OP_CHECKSIG, nullptr, DatacarrierRanges{}, 0).bytes, 0U);
+    // Taproot key path: one signature. Script path: the leaf and control block are code, the rest is data.
+    CTxIn key_path;
+    key_path.scriptWitness.stack = {Bytes(64, 1)};
+    const CScript tr = CScript() << OP_1 << Bytes(32, 5);
+    BOOST_CHECK_EQUAL(ExecutedDataBytes(key_path, tr, nullptr, DatacarrierRanges{}, 0).bytes, 0U);
+    CTxIn script_path;
+    script_path.scriptWitness.stack = {Bytes(50, 1), Bytes(30, 2), Bytes(100, 3), Bytes(33, 4)};
+    BOOST_CHECK_EQUAL(ExecutedDataBytes(script_path, tr, nullptr, DatacarrierRanges{}, 0).bytes, 80U);
+    // An anchor output spent with nothing.
+    BOOST_CHECK_EQUAL(ExecutedDataBytes(CTxIn{}, CScript() << OP_1 << valtype{0x4e, 0x73}, nullptr, DatacarrierRanges{}, 0).bytes, 0U);
+}
+
+BOOST_AUTO_TEST_CASE(accounting_failed_model_is_flagged_and_charged)
+{
+    InputTrace trace;
+    trace.status = InputTrace::Status::TRACED;
+    trace.ledger.failed = true;
+    trace.ledger.fail_reason = "test";
+    CTxIn txin;
+    txin.scriptWitness.stack = {Bytes(32, 1), Bytes(10, 2)};
+    const auto c = ExecutedDataBytes(txin, CScript() << OP_0 << Bytes(32, 5), &trace, DatacarrierRanges{}, 0);
+    BOOST_CHECK(c.untraceable && c.conservative);
+    BOOST_CHECK_EQUAL(c.bytes, 32U);
+}
+
+BOOST_AUTO_TEST_CASE(accounting_static_owned_input_is_not_added_to)
+{
+    DatacarrierRanges owned;
+    owned.whole_input = true;
+    CTxIn txin;
+    txin.scriptWitness.stack = {Bytes(300, 1), Bytes(10, 2)};
+    BOOST_CHECK_EQUAL(ExecutedDataBytes(txin, CScript() << OP_1 << Bytes(32, 5), nullptr, owned, 0).bytes, 0U);
+}
+
+BOOST_AUTO_TEST_CASE(accounting_unsigned_pk_h_has_its_own_allowance)
+{
+    // n times <sig> <key> DUP HASH160 <hash> EQUALVERIFY CHECKSIG DROP, every signature empty: the unsigned
+    // pk_h of a miniscript thresh. Ten are free, as ten unproven keys are, and the eleventh is data with its hash.
+    for (const int n : {1, 4, 6, 10, 11}) {
+        CScript script;
+        std::vector<valtype> items;
+        items.reserve(2 * n);
+        for (int i = n; i >= 1; --i) {
+            items.emplace_back();
+            items.push_back(Key(static_cast<unsigned char>(i)));
+        }
+        for (int i = 1; i <= n; ++i) script << OP_DUP << OP_HASH160 << Hash160(Key(static_cast<unsigned char>(i))) << OP_EQUALVERIFY << OP_CHECKSIG << OP_DROP;
+        script << OP_1;
+        const auto c = ChargeSpend(CScript(), Wsh(script), Wit(items, script));
+        BOOST_CHECK_EQUAL(c.extra.bytes, n <= 10 ? 0U : 54U); // the key, and its 20 byte hash with its push opcode
+    }
+}
+
+BOOST_AUTO_TEST_CASE(accounting_tapscript_untaken_branch_with_reduced_data_off)
+{
+    // On this chain a tapscript has no untaken code, since OP_IF is banned. Once the reduced data rules expire
+    // it has, and an untaken push is data in full there exactly as in a P2WSH script.
+    const unsigned int flags{FLAGS & ~REDUCED_DATA_VERIFY_FLAGS};
+    const CScript script = CScript() << OP_IF << Bytes(70, 9) << OP_SHA256 << OP_DROP << OP_ENDIF << XKey(1) << OP_CHECKSIG;
+    for (const bool taken : {false, true}) {
+        const auto t = TraceTap(script, {Schnorr(), taken ? valtype{1} : valtype{}}, flags);
+        REQUIRE_TRACED(t);
+        InputTrace trace;
+        trace.status = InputTrace::Status::TRACED;
+        trace.ledger = t.ledger;
+        const auto c = ExecutedDataBytes(CTxIn{}, CScript(), &trace, DatacarrierRanges{}, 0);
+        BOOST_CHECK_EQUAL(c.bytes, 71U); // 70 bytes and the push opcode, whether it ran or not
+    }
+}
+
+BOOST_AUTO_TEST_CASE(accounting_empty_witness_item_is_a_source)
+{
+    // The timeout path of a BOLT 3 HTLC compares an empty item with the hash of the revocation key. The empty
+    // item is the spender's, so the comparison is a lock and the 20 byte constant is credited; if the empty
+    // item counted as a constant, the comparison would check nothing and the hash would be data.
+    const CScript script = CScript() << OP_DUP << OP_HASH160 << Hash160(Key(9)) << OP_EQUAL << OP_IF << OP_CHECKSIG << OP_ELSE << OP_DROP << Key(1) << OP_CHECKSIG << OP_ENDIF;
+    const auto c = ChargeSpend(CScript(), Wsh(script), Wit({Sig(), {}}, script));
+    BOOST_CHECK_EQUAL(c.extra.bytes, 0U);
+    // And an empty scriptSig push (OP_0) in a P2SH spend is a source the same way.
+    const CScript redeem = CScript() << OP_DUP << OP_HASH160 << Hash160(Key(9)) << OP_EQUAL << OP_IF << OP_CHECKSIG << OP_ELSE << OP_DROP << Key(1) << OP_CHECKSIG << OP_ENDIF;
+    const CScript spk = GetScriptForDestination(ScriptHash(redeem));
+    BOOST_CHECK_EQUAL(ChargeSpend(CScript() << Sig() << OP_0 << valtype(redeem.begin(), redeem.end()), spk, CScriptWitness()).extra.bytes, 0U);
+}
+
+BOOST_AUTO_TEST_CASE(accounting_honest_spends_pay_nothing)
+{
+    // P2WSH 1-of-1, the anchor swept after 16 blocks with an empty signature, P2SH 3-of-5, P2SH-P2WSH.
+    const CScript one = CScript() << OP_1 << Key(1) << OP_1 << OP_CHECKMULTISIG;
+    BOOST_CHECK_EQUAL(ChargeSpend(CScript(), Wsh(one), Wit({{}, Sig()}, one)).extra.bytes, 0U);
+
+    const CScript anchor = CScript() << Key(1) << OP_CHECKSIG << OP_IFDUP << OP_NOTIF << OP_16 << OP_CHECKSEQUENCEVERIFY << OP_ENDIF;
+    for (const bool signed_spend : {false, true}) {
+        BOOST_CHECK_EQUAL(ChargeSpend(CScript(), Wsh(anchor), Wit({signed_spend ? Sig() : valtype{}}, anchor)).extra.bytes, 0U);
+    }
+
+    const CScript multisig = CScript() << OP_3 << Key(1) << Key(2) << Key(3) << Key(4) << Key(5) << OP_5 << OP_CHECKMULTISIG;
+    const CScript p2sh = GetScriptForDestination(ScriptHash(multisig));
+    const CScript sig_script = CScript() << OP_0 << Sig() << Sig() << Sig() << valtype(multisig.begin(), multisig.end());
+    BOOST_CHECK_EQUAL(ChargeSpend(sig_script, p2sh, CScriptWitness()).extra.bytes, 0U);
+
+    const CScript wsh_inner = CScript() << OP_1 << Key(1) << OP_1 << OP_CHECKMULTISIG;
+    const CScript program = Wsh(wsh_inner);
+    const CScript nested = GetScriptForDestination(ScriptHash(program));
+    BOOST_CHECK_EQUAL(ChargeSpend(CScript() << valtype(program.begin(), program.end()), nested, Wit({{}, Sig()}, wsh_inner)).extra.bytes, 0U);
+
+    const valtype pk{Key(1)};
+    BOOST_CHECK_EQUAL(ChargeSpend(CScript() << Sig() << pk, CScript() << OP_DUP << OP_HASH160 << Hash160(pk) << OP_EQUALVERIFY << OP_CHECKSIG, CScriptWitness()).extra.bytes, 0U);
+}
+
+BOOST_AUTO_TEST_CASE(accounting_does_not_depend_on_the_input_cache)
+{
+    // With traces given, the input cache of the static pass is neither filled nor read: the executed-data
+    // accounting needs the ranges of the full counting pass of every input. So the result is the same
+    // with no cache, an empty one, one a static pass filled, and one holding nonsense.
+    const CScript envelope = CScript() << OP_FALSE << OP_IF << Bytes(100, 3) << OP_ENDIF << Key(1) << OP_CHECKSIG;
+    const CScript dropping = CScript() << OP_DROP << Key(2) << OP_CHECKSIG;
+    const CScriptWitness envelope_witness{Wit({Sig()}, envelope)};
+    const CScriptWitness dropping_witness{Wit({Sig(), Bytes(80, 5)}, dropping)};
+    const CScript spks[] = {Wsh(envelope), Wsh(dropping)};
+    const CScriptWitness* witnesses[] = {&envelope_witness, &dropping_witness};
+
+    CCoinsView dummy;
+    CCoinsViewCache view{&dummy};
+    CMutableTransaction mtx;
+    std::vector<InputTrace> traces;
+    for (size_t i{0}; i < 2; ++i) {
+        const COutPoint prevout{Txid::FromUint256(uint256{static_cast<unsigned char>(i + 1)}), 0};
+        view.AddCoin(prevout, Coin{CTxOut{COIN, spks[i]}, 1, false}, true);
+        mtx.vin.emplace_back(prevout);
+        mtx.vin.back().scriptWitness = *witnesses[i];
+        const Traced t = TraceSpend(CScript(), spks[i], *witnesses[i]);
+        REQUIRE_TRACED(t);
+        InputTrace trace;
+        trace.status = InputTrace::Status::TRACED;
+        trace.ledger = t.ledger;
+        traces.push_back(std::move(trace));
+    }
+    mtx.vout.emplace_back(COIN, CScript() << OP_TRUE);
+    const CTransaction tx{mtx};
+
+    const std::vector<VerifiedKeys> verified{VerifiedKeys{Key(1)}, VerifiedKeys{Key(2)}};
+    const auto same = [](const std::vector<DatacarrierInputCache>& a, const std::vector<DatacarrierInputCache>& b) {
+        return std::equal(a.begin(), a.end(), b.begin(), b.end(), [](const DatacarrierInputCache& x, const DatacarrierInputCache& y) {
+            return x.first == y.first && x.second == y.second && x.normal == y.normal;
+        });
+    };
+
+    std::vector<DatacarrierInputCache> filled;
+    const auto static_only{DatacarrierBytes(tx, view, /*verified_keys=*/nullptr, &filled)};
+    BOOST_REQUIRE_EQUAL(filled.size(), 2U);
+
+    for (const std::vector<VerifiedKeys>* keys : {static_cast<const std::vector<VerifiedKeys>*>(nullptr), &verified}) {
+        bool untraceable{false};
+        const auto baseline{DatacarrierBytes(tx, view, keys, /*input_cache=*/nullptr, &traces, &untraceable)};
+        BOOST_CHECK(!untraceable);
+        // Not vacuous: the dropped witness item is charged on top of the static count.
+        BOOST_CHECK_GT(baseline.second, static_only.second);
+
+        std::vector<DatacarrierInputCache> empty;
+        std::vector<DatacarrierInputCache> prefilled{filled};
+        std::vector<DatacarrierInputCache> nonsense(2, DatacarrierInputCache{9999, 9999, true});
+        for (std::vector<DatacarrierInputCache>* cache : {&empty, &prefilled, &nonsense}) {
+            const std::vector<DatacarrierInputCache> before{*cache};
+            bool untraceable_cached{false};
+            const auto with_cache{DatacarrierBytes(tx, view, keys, cache, &traces, &untraceable_cached)};
+            BOOST_CHECK(with_cache == baseline);
+            BOOST_CHECK_EQUAL(untraceable_cached, untraceable);
+            BOOST_CHECK(same(*cache, before)); // neither filled nor modified
+        }
+    }
+}
+
+BOOST_AUTO_TEST_CASE(untaken_flow_ops_do_not_change_the_charge)
+{
+    // A long nest of untaken conditionals over a deep stack of large items. An opcode that did not run
+    // touched neither stack, so there is nothing for the tracer to check after it, and fingerprinting the
+    // window again would cost the window for every opcode of an untaken branch.
+    auto measure = [&](bool tap, size_t nest) {
+        std::vector<valtype> items;
+        items.reserve(10);
+        for (size_t i = 0; i < 10; ++i) items.push_back(Bytes(520, static_cast<unsigned char>(i)));
+        CScript script = CScript() << OP_0 << OP_IF;
+        for (size_t i = 0; i < nest; ++i) script << OP_IF << OP_ENDIF;
+        script << OP_ENDIF;
+        const auto start{std::chrono::steady_clock::now()};
+        // Tapscript bans OP_IF while the reduced data rules are in force, so that shape is tested as it
+        // will be once they expire, the way accounting_tapscript_untaken_branch_with_reduced_data_off is.
+        const Traced t{tap ? TraceTap(script, items, FLAGS & ~REDUCED_DATA_VERIFY_FLAGS) : TraceWsh(script, items)};
+        const auto ms{std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start).count()};
+        REQUIRE_TRACED(t);
+        InputTrace trace;
+        trace.status = InputTrace::Status::TRACED;
+        trace.ledger = t.ledger;
+        const auto c = ExecutedDataBytes(CTxIn{}, CScript(), &trace, DatacarrierRanges{}, 0);
+        BOOST_TEST_MESSAGE("flow tap=" << tap << " nest=" << nest << " script=" << script.size()
+                                        << " total=" << t.ledger.TotalDataBytes() << " bytes=" << c.bytes
+                                        << " ms=" << ms);
+        // Coarse guard only, as above: the caller compares the charge across nest depths.
+        BOOST_CHECK_LT(ms, 2000);
+        return std::pair<uint64_t, uint64_t>{t.ledger.TotalDataBytes(), c.bytes};
+    };
+    // P2WSH: 99 nested pairs plus the outer conditional fill the 201 opcode limit.
+    const auto wsh{measure(false, 99)};
+    // Tapscript has no opcode limit, so the nest is as long as the leaf is.
+    const auto tap{measure(true, 4998)};
+    // Ten witness items of 520 bytes that nothing used. The top one is read as the result of the run, which
+    // a raw value needs one byte for. The untaken conditionals are flow control and are charged nothing,
+    // however many of them there are.
+    BOOST_CHECK_EQUAL(wsh.first, 10U * 520U - 1U);
+    BOOST_CHECK_EQUAL(wsh.second, 10U * 520U - 1U);
+    BOOST_CHECK_EQUAL(tap.first, wsh.first);
+    BOOST_CHECK_EQUAL(tap.second, wsh.second);
 }
 
 // ---- the model must hold for every script -----------------------------------------------------
