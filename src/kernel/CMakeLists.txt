@@ -39,6 +39,7 @@ add_library(bitcoinkernel
   ../node/utxo_snapshot.cpp
   ../policy/coin_age_priority.cpp
   ../policy/ephemeral_policy.cpp
+  ../policy/executed_data.cpp
   ../policy/feerate.cpp
   ../policy/packages.cpp
   ../policy/policy.cpp
