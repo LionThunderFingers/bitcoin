@@ -895,7 +895,14 @@ void ExecutedDataTracer::Apply(const Real& stack)
             if (a.form == Form::SOURCE) {
                 r.form = Form::HASHED;
                 r.src = a.src;
-                r.key_hash = op == OP_HASH160 && (m_sources[a.src].len == 33 || m_sources[a.src].len == 65);
+                // Under the standard flags a segwit v0 signature check takes only a compressed key
+                // (WITNESS_PUBKEYTYPE) and a tapscript one no 33 or 65 byte key at all
+                // (DISCOURAGE_UPGRADABLE_PUBKEYTYPE), even with an empty signature. So a 65 byte source has
+                // the shape of an honest key only in legacy script, and a 33 byte one everywhere but tapscript.
+                const uint32_t key_len{m_sources[a.src].len};
+                const SigVersion sigversion{m_runs[m_run_index].sigversion};
+                r.key_hash = op == OP_HASH160 && ((key_len == 33 && sigversion != SigVersion::TAPSCRIPT) ||
+                                                  (key_len == 65 && sigversion == SigVersion::BASE));
             }
             s.push_back(std::move(r));
             derived_top = true;

@@ -1278,4 +1278,34 @@ BOOST_AUTO_TEST_CASE(small_credit_budget_is_not_spent_on_the_witness_program)
     }
 }
 
+BOOST_AUTO_TEST_CASE(uncompressed_key_hash_lock_is_no_key_outside_legacy_script)
+{
+    // Segwit v0 checks only compressed keys under the standard flags, so a 65 byte value hashed against a
+    // 20 byte constant there is a plain hash lock (credit capped at LOCK_CREDIT_CAP), not a key named by
+    // its hash. A 33 byte one still is, and so is a 65 byte one in legacy P2SH.
+    for (const size_t len : {size_t{33}, size_t{65}}) {
+        const valtype value{Bytes(len, 0x04)};
+        const CScript script = CScript() << OP_HASH160 << Hash160(value) << OP_EQUALVERIFY << OP_1;
+        const auto wsh = ChargeSpend(CScript(), Wsh(script), Wit({value}, script));
+        BOOST_CHECK_EQUAL(wsh.extra.bytes, len == 33 ? 0U : len - ExecutedDataTracer::LOCK_CREDIT_CAP);
+
+        const valtype redeem(script.begin(), script.end());
+        const CScript spk = CScript() << OP_HASH160 << Hash160(redeem) << OP_EQUAL;
+        const auto p2sh = ChargeSpend(CScript() << value << redeem, spk, CScriptWitness());
+        BOOST_CHECK_EQUAL(p2sh.extra.bytes, 0U);
+
+        // P2SH-wrapped P2WSH runs the same witness script, so it is charged like P2WSH
+        const CScript program{Wsh(script)};
+        const valtype program_bytes(program.begin(), program.end());
+        const CScript wrapped = CScript() << OP_HASH160 << Hash160(program_bytes) << OP_EQUAL;
+        const auto sh_wsh = ChargeSpend(CScript() << program_bytes, wrapped, Wit({value}, script));
+        BOOST_CHECK_EQUAL(sh_wsh.extra.bytes, wsh.extra.bytes);
+
+        // Tapscript takes neither size of key, so both are ordinary hash locks there
+        const auto tap = TraceTap(script, {value});
+        REQUIRE_TRACED(tap);
+        BOOST_CHECK_EQUAL(tap.ledger.TotalDataBytes(), len - ExecutedDataTracer::LOCK_CREDIT_CAP);
+    }
+}
+
 BOOST_AUTO_TEST_SUITE_END()
