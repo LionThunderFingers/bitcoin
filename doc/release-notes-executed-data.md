@@ -9,9 +9,10 @@ Policy
   `txn-datacarrier-exceeded`, and one whose script the count cannot follow is
   refused with `txn-datacarrier-untraceable`. Per-input allowances keep real
   spends at nothing: three hash locks, the first of them free up to 64 bytes of
-  preimage and the others up to 32, ten key hashes a script names rather than
-  pushes, six of those in code that did not run, 16 bytes of untaken numbers,
-  80 bytes of untaken code and 64 bytes of small values. The new
+  preimage and the others up to 32, each against a single script push credited
+  up to 32 bytes and only when the lock held, ten key hashes a script names
+  rather than pushes, six of those in code that did not run, 16 bytes of
+  untaken numbers, 80 bytes of untaken code and 64 bytes of small values. The new
   `-datacarrierexecuted` option (default: 1) turns the extra count off, and
   `-corepolicy` turns it off with `-datacarrierfullcount`, which it needs.
   Consensus and block validation are untouched: the count reads the policy

@@ -17,6 +17,7 @@
 #include <script/script.h>
 #include <test/util/random.h>
 #include <test/util/setup_common.h>
+#include <util/strencodings.h>
 
 #include <boost/test/unit_test.hpp>
 
@@ -365,13 +366,21 @@ BOOST_AUTO_TEST_CASE(untaken_branch_is_not_executed)
 
 BOOST_AUTO_TEST_CASE(hash_lock_boundaries)
 {
-    for (const size_t len : {size_t{32}, size_t{33}, size_t{80}}) {
+    for (const size_t len : {size_t{32}, size_t{33}, size_t{64}, size_t{65}, size_t{80}}) {
         const valtype pre{Bytes(len, 1)};
         const CScript script = CScript() << OP_SHA256 << Sha256(pre) << OP_EQUALVERIFY << Key(1) << OP_CHECKSIG;
         const auto t = TraceWsh(script, {Sig(), pre});
         REQUIRE_TRACED(t);
-        // A preimage is free up to 32 bytes, and so is the hash it was checked against.
-        BOOST_CHECK_EQUAL(t.ledger.TotalDataBytes(), len - 32);
+        // A preimage is free up to LOCK_CREDIT_CAP (64) bytes, and so is the hash it was checked against.
+        BOOST_CHECK_EQUAL(t.ledger.TotalDataBytes(), len > ExecutedDataTracer::LOCK_CREDIT_CAP ? len - ExecutedDataTracer::LOCK_CREDIT_CAP : 0U);
+    }
+    // HASH160 locks are credited the same way, and the same three locks per input hold with 64 byte preimages.
+    for (const size_t len : {size_t{64}, size_t{65}}) {
+        const valtype pre{Bytes(len, 1)};
+        const CScript script = CScript() << OP_HASH160 << Hash160(pre) << OP_EQUALVERIFY << Key(1) << OP_CHECKSIG;
+        const auto t = TraceWsh(script, {Sig(), pre});
+        REQUIRE_TRACED(t);
+        BOOST_CHECK_EQUAL(t.ledger.TotalDataBytes(), len - 64U);
     }
 }
 
@@ -393,6 +402,83 @@ BOOST_AUTO_TEST_CASE(lock_allowance_three_vs_four)
     // The fourth lock gets no credit for its preimage and none for its hash.
     BOOST_CHECK_EQUAL(run(4).TotalDataBytes(), 64U);
     BOOST_CHECK_EQUAL(run(6).TotalDataBytes(), 192U);
+}
+
+BOOST_AUTO_TEST_CASE(lock_allowance_with_64_byte_preimages)
+{
+    // The crc-20 hash locks on mainnet reveal 64 byte preimages, one a lock: the first lock of an input is free
+    // up to 64 bytes, the others up to 32, and the fourth lock is charged in full, its preimage and its hash.
+    auto run = [](size_t locks, size_t len, bool sha) {
+        CScript script;
+        std::vector<valtype> stack{Sig()};
+        auto pre = [&](size_t i) { return Bytes(len, static_cast<unsigned char>(i)); };
+        for (size_t i = locks; i-- > 0;) stack.push_back(pre(i));
+        for (size_t i = 0; i < locks; ++i) script << (sha ? OP_SHA256 : OP_HASH160) << (sha ? Sha256(pre(i)) : Hash160(pre(i))) << OP_EQUALVERIFY;
+        script << Key(1) << OP_CHECKSIG;
+        auto t = TraceWsh(script, stack);
+        BOOST_REQUIRE_MESSAGE(t.ok && !t.ledger.failed, t.ledger.fail_reason);
+        return t.ledger;
+    };
+    for (const bool sha : {true, false}) {
+        const uint32_t digest{sha ? 32U : 20U};
+        BOOST_CHECK_EQUAL(run(1, 64, sha).TotalDataBytes(), 0U);
+        BOOST_CHECK_EQUAL(run(3, 32, sha).TotalDataBytes(), 0U);
+        BOOST_CHECK_EQUAL(run(3, 64, sha).TotalDataBytes(), 64U); // two locks past the first lose 32 each
+        BOOST_CHECK_EQUAL(run(3, 64, sha).lock_slots_left, 0U);
+        BOOST_CHECK_EQUAL(run(4, 64, sha).TotalDataBytes(), 64U + 64U + digest);
+        // A preimage past the cap is charged for the bytes past it.
+        BOOST_CHECK_EQUAL(run(1, 65, sha).TotalDataBytes(), 1U);
+        BOOST_CHECK_EQUAL(run(3, 65, sha).TotalDataBytes(), 1U + 33U + 33U);
+        BOOST_CHECK_EQUAL(run(1, 100, sha).TotalDataBytes(), 36U);
+    }
+}
+
+BOOST_AUTO_TEST_CASE(lock_credit_cap_goes_where_it_helps)
+{
+    // A SHA256 lock on a 32 byte preimage has the larger credit of the two (32 + a 32 byte digest), but the
+    // larger cap is worth nothing to it: a 32 byte preimage is free under either cap. The HASH160 lock on a 40
+    // byte preimage is the one that needs it, so it gets it and the input is charged nothing.
+    const valtype a{Bytes(32, 1)};
+    const valtype b{Bytes(40, 2)};
+    const CScript script = CScript() << OP_SHA256 << Sha256(a) << OP_EQUALVERIFY
+                                     << OP_HASH160 << Hash160(b) << OP_EQUALVERIFY
+                                     << Key(1) << OP_CHECKSIG;
+    const auto t = TraceWsh(script, {Sig(), b, a});
+    REQUIRE_TRACED(t);
+    BOOST_CHECK_EQUAL(t.ledger.TotalDataBytes(), 0U);
+    BOOST_CHECK_EQUAL(t.ledger.lock_slots_used, 2U);
+    // The other way round, with the long preimage on the lock that also has the larger digest, is the same.
+    const valtype c{Bytes(40, 3)};
+    const CScript script2 = CScript() << OP_SHA256 << Sha256(c) << OP_EQUALVERIFY
+                                      << OP_HASH160 << Hash160(a) << OP_EQUALVERIFY
+                                      << Key(1) << OP_CHECKSIG;
+    const auto t2 = TraceWsh(script2, {Sig(), a, c});
+    REQUIRE_TRACED(t2);
+    BOOST_CHECK_EQUAL(t2.ledger.TotalDataBytes(), 0U);
+}
+
+BOOST_AUTO_TEST_CASE(lock_credit_ranking_is_deterministic)
+{
+    // Only the lock with the largest credit takes LOCK_CREDIT_CAP, so which lock that is must not depend on the
+    // order the locks appear in the script or on the stack: every permutation of the same preimages is charged
+    // the same. 64 is free, 48 and 40 are credited LOCK_CREDIT_CAP_OTHER (32), so 16 + 8 is charged. Crediting
+    // every lock at 32 would charge 56, crediting every lock at 64 would charge nothing.
+    auto run = [](const std::vector<size_t>& lens) {
+        CScript script;
+        std::vector<valtype> stack{Sig()};
+        auto pre = [&](size_t i) { return Bytes(lens[i], static_cast<unsigned char>(i + 1)); };
+        for (size_t i = lens.size(); i-- > 0;) stack.push_back(pre(i));
+        for (size_t i = 0; i < lens.size(); ++i) script << OP_SHA256 << Sha256(pre(i)) << OP_EQUALVERIFY;
+        script << Key(1) << OP_CHECKSIG;
+        auto t = TraceWsh(script, stack);
+        BOOST_REQUIRE_MESSAGE(t.ok && !t.ledger.failed, t.ledger.fail_reason);
+        BOOST_CHECK_EQUAL(t.ledger.lock_slots_used, lens.size());
+        return t.ledger.TotalDataBytes();
+    };
+    std::vector<size_t> lens{40, 48, 64};
+    do {
+        BOOST_CHECK_EQUAL(run(lens), 24U);
+    } while (std::next_permutation(lens.begin(), lens.end()));
 }
 
 BOOST_AUTO_TEST_CASE(same_source_in_several_locks_counts_once)
@@ -462,7 +548,7 @@ BOOST_AUTO_TEST_CASE(small_lock_is_exempt)
 BOOST_AUTO_TEST_CASE(large_constant_against_tiny_witness_is_not_free)
 {
     // <1B> <32B payload> EQUAL NOTIF ENDIF: the exemption is only for two small sides. A false comparison
-    // that steers a branch credits like a true one, so each of these spends a slot of the allowance.
+    // of a raw witness item unlocked nothing, so it credits neither side, but it still takes a slot.
     auto run = [](size_t n) {
         CScript script;
         std::vector<valtype> stack{Sig()};
@@ -475,10 +561,9 @@ BOOST_AUTO_TEST_CASE(large_constant_against_tiny_witness_is_not_free)
         BOOST_REQUIRE_MESSAGE(t.ok && !t.ledger.failed, t.ledger.fail_reason);
         return t.ledger;
     };
-    BOOST_CHECK_EQUAL(run(3).TotalDataBytes(), 0U);
+    BOOST_CHECK_EQUAL(run(3).TotalDataBytes(), 3U * 33U);
     BOOST_CHECK_EQUAL(run(3).lock_slots_used, 3U);
-    // Past the allowance the payload constant is data again.
-    BOOST_CHECK_EQUAL(run(4).TotalDataBytes(), 33U);
+    BOOST_CHECK_EQUAL(run(4).TotalDataBytes(), 4U * 33U);
 }
 
 BOOST_AUTO_TEST_CASE(false_lock_result_dropped_earns_nothing)
@@ -489,6 +574,109 @@ BOOST_AUTO_TEST_CASE(false_lock_result_dropped_earns_nothing)
     REQUIRE_TRACED(t);
     // The comparison result never reaches a decision.
     BOOST_CHECK_EQUAL(t.ledger.TotalDataBytes(), 64U);
+}
+
+BOOST_AUTO_TEST_CASE(constant_chain_is_not_a_lock_constant)
+{
+    // <c1> <c2> EQUAL <c3> EQUAL ... <cn> EQUAL EQUALVERIFY against an empty witness item: no witness item went
+    // into the chain, but it is computed from n pushes. Were it the constant of one lock, every ci would be
+    // credited as that lock's constant and n payload pushes would ride free.
+    for (const bool tap : {false, true}) {
+        CScript script;
+        script << Bytes(64, 1);
+        for (unsigned char i = 2; i <= 4; ++i) script << Bytes(64, i) << OP_EQUAL;
+        script << OP_EQUALVERIFY;
+        if (tap) {
+            script << OP_1;
+        } else {
+            script << Key(1) << OP_CHECKSIG;
+        }
+        const auto t = tap ? TraceTap(script, {valtype{}}) : TraceWsh(script, {Sig(), valtype{}});
+        REQUIRE_TRACED(t);
+        // Each comparison in the chain draws 4 bytes on the small-value budget; the rest of the pushes is charged.
+        BOOST_CHECK_EQUAL(t.ledger.small_credit_used, 16U);
+        BOOST_CHECK_EQUAL(t.ledger.TotalDataBytes(), 4U * 64U - 16U);
+        BOOST_CHECK_EQUAL(t.ledger.lock_slots_used, 0U);
+    }
+}
+
+BOOST_AUTO_TEST_CASE(failing_lock_is_not_credited)
+{
+    // <c> EQUAL NOT VERIFY: the witness item is shown not to be the constant. Nothing was unlocked by it, so
+    // neither side is credited when the witness side is raw.
+    auto run = [](size_t len) {
+        const CScript script = CScript() << Bytes(len, 7) << OP_EQUAL << OP_NOT << OP_VERIFY << Key(1) << OP_CHECKSIG;
+        auto t = TraceWsh(script, {Sig(), Bytes(len, 8)});
+        BOOST_REQUIRE_MESSAGE(t.ok && !t.ledger.failed, t.ledger.fail_reason);
+        return t.ledger;
+    };
+    BOOST_CHECK_EQUAL(run(64).TotalDataBytes(), 128U);
+    BOOST_CHECK_EQUAL(run(32).TotalDataBytes(), 64U);
+    // A failing hash lock: the preimage is charged, its digest (a hash lock's constant) is credited.
+    const valtype pre{Bytes(32, 1)};
+    const CScript script = CScript() << OP_SHA256 << Sha256(Bytes(32, 2)) << OP_EQUAL << OP_NOT << OP_VERIFY << Key(1) << OP_CHECKSIG;
+    const auto t = TraceWsh(script, {Sig(), pre});
+    REQUIRE_TRACED(t);
+    BOOST_CHECK_EQUAL(t.ledger.TotalDataBytes(), 32U);
+}
+
+BOOST_AUTO_TEST_CASE(failing_locks_on_a_held_item_credit_no_constants)
+{
+    // One witness item compared with many constants: one comparison holds, the rest fail. The item is one lock
+    // group, but only the constant it matched (or, for a hashed item, a single digest it failed against) is
+    // credited, or every failing comparison would carry a free constant in one slot of the allowance.
+    for (const bool hashed : {false, true}) {
+        const valtype item{Bytes(32, 1)};
+        CScript script;
+        for (unsigned char i = 2; i <= 5; ++i) {
+            script << OP_DUP;
+            if (hashed) script << OP_SHA256;
+            script << Bytes(32, i) << OP_EQUAL << OP_NOT << OP_VERIFY;
+        }
+        if (hashed) {
+            script << OP_SHA256 << Sha256(item);
+        } else {
+            script << item;
+        }
+        script << OP_EQUALVERIFY << Key(1) << OP_CHECKSIG;
+        const auto t = TraceWsh(script, {Sig(), item});
+        REQUIRE_TRACED(t);
+        BOOST_TEST_MESSAGE("hashed=" << hashed << " total=" << t.ledger.TotalDataBytes() << " slots=" << t.ledger.lock_slots_used);
+        BOOST_CHECK_EQUAL(t.ledger.TotalDataBytes(), hashed ? 3U * 32U : 4U * 32U);
+        BOOST_CHECK_EQUAL(t.ledger.lock_slots_used, 1U);
+    }
+}
+
+BOOST_AUTO_TEST_CASE(key_hash_tests_that_fail_credit_one_hash)
+{
+    // A 33 byte item tested against many key hashes that do not match it, then against its own: the pk_h
+    // allowance credits the hash it matched and the first it failed against (a revocation test), not the rest.
+    for (const bool sig : {false, true}) {
+        const valtype key{Key(1)};
+        CScript script;
+        for (unsigned char i = 0; i < 8; ++i) script << OP_DUP << OP_HASH160 << Bytes(20, static_cast<unsigned char>(50 + i)) << OP_EQUAL << OP_NOT << OP_VERIFY;
+        script << OP_DUP << OP_HASH160 << Hash160(key) << OP_EQUALVERIFY;
+        if (sig) {
+            script << OP_CHECKSIG;
+        } else {
+            script << OP_DROP << OP_1;
+        }
+        const auto t = sig ? TraceWsh(script, {Sig(), key}) : TraceWsh(script, {key});
+        REQUIRE_TRACED(t);
+        BOOST_CHECK_EQUAL(t.ledger.TotalDataBytes(), 7U * 20U);
+    }
+}
+
+BOOST_AUTO_TEST_CASE(lock_constant_credit_is_capped)
+{
+    // A held lock on a 64 byte constant: the witness item takes the 64 byte cap, the constant only
+    // LOCK_CONSTANT_CREDIT_CAP, since the constant of a hash lock is a digest.
+    const valtype c{Bytes(64, 3)};
+    const CScript script = CScript() << c << OP_EQUALVERIFY << Key(1) << OP_CHECKSIG;
+    const auto t = TraceWsh(script, {Sig(), c});
+    REQUIRE_TRACED(t);
+    BOOST_CHECK_EQUAL(t.ledger.TotalDataBytes(), 64U - ExecutedDataTracer::LOCK_CONSTANT_CREDIT_CAP);
+    BOOST_CHECK_EQUAL(t.ledger.lock_slots_used, 1U);
 }
 
 BOOST_AUTO_TEST_CASE(size_then_hash_lock_miniscript_style)
@@ -888,6 +1076,141 @@ BOOST_AUTO_TEST_CASE(accounting_untaken_small_numbers_are_budgeted)
     BOOST_CHECK_EQUAL(ChargeSpend(CScript(), Wsh(six), Wit({Sig(), {}}, six)).extra.bytes, 0U);
 }
 
+namespace {
+//! The witness scripts of the two inputs of 3df49a42e4c2329efdc90210afa8fee7e35dc97be88e21e436ef99a99e5ab02b (block
+//! 981892), a decaying multisig: a 3-of-6 on the spending path and, in each of the two branches that never run, a
+//! timelocked threshold of key hashes in the shape of a miniscript pk_h. Thirteen key hashes and 91 opcode bytes
+//! lie in code that does not run.
+const char* const VAULT_SCRIPT_0 =
+    "6376a91413109f2c925c117caeae8ab215d853ca7819ee4a88ac6b76a91479a29af52ff6313c85ed5c7d0d314a9180e4"
+    "afc588ac6c936b76a914abd1630c52bbed32e7f4ea9f46e786745733704c88ac6c936b76a914d58b3c02409ff099d65b"
+    "b4b37c12c73bcc72245588ac6c936b76a91414e1531a9ea4d2c34be8942ee8776e7263a857f288ac6c936b76a914babd"
+    "86d7bd35bc29b8b4c388169437ab755fcfd288ac6c936b76a91421ec9c988c664d169c30f9d48c60fda85c79baf888ac"
+    "6c9352880374cd00b2675321033171379978c8f6b73c49342e3f4abf96d8fa64480897ac648ae3ebade11f266d21025e"
+    "95ba504f71f405806b002f5de885ceaf51fed646497c6359ae8227ac4a9ad22103b6a73d159322baea50f9d7c31dde67"
+    "e2f7f7838ce1d1a866b80e335ba48617032103390285f89c40b2c9cb16da30dec48974b690a556428b6c4a5f51e50d51"
+    "e8d07d21027d70edf88b2d8a1cce3df8d271bd0fef01561abc6a280dcb33850bc64709f0d42103878c1d236d7ee9b869"
+    "a85d31bb8cbfe46ee083347e5a0189122b51617bc547ba56ae736476a914ffb24f621166ea93f826dfc7d33b3b8cfcf7"
+    "bd6888ac6b76a9140da27e62bbe973f37bb4d085ff3e3dbdf16f0e9288ac6c936b76a914b5a30e2ecea51b6961f53932"
+    "12fd82f40a79781d88ac6c936b76a914e8fe4acca79d039a35e9fb43de7a1da1bd01a6a688ac6c936b76a914e77f4fc1"
+    "cc6720c329ecdde4f26307b87ef9452e88ac6c936b76a914ba790bdcc60615611ddcf377aff69a56769d8e1188ac6c93"
+    "528802f166b26868";
+const char* const VAULT_SCRIPT_1 =
+    "6376a914ed189afe028fc6d1ceb7949c938d7e8c5f7cea5f88ac6b76a9149c93ce65be9331b7178df01e3300d2e28fec"
+    "0dcd88ac6c936b76a91483392ff900d456a8633ad383999e092b6c8b057088ac6c936b76a91416de5bd00e480c24d039"
+    "95d749cd90dc7b21795488ac6c936b76a914e9dc26a044fcb239ead6c0b1efd840bbff050ce988ac6c936b76a91469c9"
+    "a7cbbfee5c5b02a978631e1cff168fa1c38e88ac6c936b76a914eac9dcca031d0ed50cc0064f498ab459667da46688ac"
+    "6c9352880374cd00b26753210263c07b4c4a41bd8f43ba1000a9032f99fe85836435ab7fac062ccad4805f847c2103d6"
+    "4df049142b24e48e375bdc39eb936d0bbcbbda3d8bb444e27ec240fe500ff0210336f259065a5cbda9aebc58da7daea3"
+    "31cc9b2581bcd07147893ca0cff2f24a102102ff55becc2be312002741ca4c40cc3c75c5cc6c4bbe50bc6d2577b3fa9f"
+    "417f302103b9c166004ca682456043ffe2c7af2d29679fd4b91fffb64887174f54c35ac2122102fbdea0b1c58f7ddf3e"
+    "84963cc856cfc7c9592e734b8c151fd6e5be548704168956ae736476a914790cc239c95a005da7b8205f28965cc3b706"
+    "6ece88ac6b76a914416900dfbbe66c84a8c6649199a718b55773f3e388ac6c936b76a914240ca5e412283f1ebc70c720"
+    "ff546313f3de472188ac6c936b76a914114d9baf84d3af038e1926451fd70902c22f18ce88ac6c936b76a91433148358"
+    "b5d4e9aae878a5367d1e44be6c6e1aee88ac6c936b76a914655b549184f1b5041beef740b8df13f03b2a58e188ac6c93"
+    "528802f166b26868";
+
+//! n untaken pk_h in the shape DUP HASH160 <20 bytes> EQUALVERIFY CHECKSIG, glued as a threshold glues them.
+CScript PkhRun(size_t n, unsigned char seed)
+{
+    CScript out;
+    for (size_t i = 0; i < n; ++i) {
+        if (i) out << OP_TOALTSTACK;
+        out << OP_DUP << OP_HASH160 << Bytes(20, static_cast<unsigned char>(seed + i)) << OP_EQUALVERIFY << OP_CHECKSIG;
+        if (i) out << OP_FROMALTSTACK << OP_ADD;
+    }
+    return out;
+}
+
+//! The charge for a spend of IF <untaken> ENDIF <key> CHECKSIG, the branch not taken.
+uint64_t UntakenCharge(const CScript& untaken)
+{
+    CScript script = CScript() << OP_IF;
+    script.insert(script.end(), untaken.begin(), untaken.end());
+    script << OP_ENDIF << Key(1) << OP_CHECKSIG;
+    return ChargeSpend(CScript(), Wsh(script), Wit({Sig(), {}}, script)).extra.bytes;
+}
+} // namespace
+
+BOOST_AUTO_TEST_CASE(accounting_decaying_multisig_vault_is_accepted)
+{
+    // The mainnet vault: both inputs spend the 3-of-6, and the thirteen key hashes of the recovery paths are
+    // not data. Before the pk_h allowance each input was charged 74 (three hashes past the ten slots, eleven
+    // opcode bytes past the budget).
+    for (const char* hex : {VAULT_SCRIPT_0, VAULT_SCRIPT_1}) {
+        const std::vector<unsigned char> raw{ParseHex(hex)};
+        const CScript script{raw.begin(), raw.end()};
+        const auto c = ChargeSpend(CScript(), Wsh(script), Wit({{}, Sig(), Sig(), Sig(), {}}, script));
+        BOOST_CHECK_EQUAL(c.extra.bytes, 0U);
+    }
+}
+
+BOOST_AUTO_TEST_CASE(accounting_untaken_pkh_allowance)
+{
+    // Ten slots shared with the other hashes, six more for the shape: sixteen free, then 21 bytes a hash.
+    const uint32_t shared{ExecutedDataTracer::KEY_LOCK_ALLOWANCE}, own{ExecutedDataTracer::UNTAKEN_PKH_ALLOWANCE};
+    for (const uint32_t n : {1U, 13U, shared + own, shared + own + 1, shared + own + 3}) {
+        BOOST_CHECK_EQUAL(UntakenCharge(PkhRun(n, 1)), n <= shared + own ? 0U : static_cast<uint64_t>(n - shared - own) * 21U);
+    }
+    // The four opcodes of a free slot draw nothing on the opcode budget, but the glue between the slots
+    // (TOALTSTACK, FROMALTSTACK, ADD: 3 a slot, 45 for sixteen) does: it leaves 35 no-ops free.
+    {
+        CScript untaken{PkhRun(shared + own, 1)};
+        for (size_t i = 0; i < ExecutedDataTracer::UNTAKEN_OPCODE_BUDGET - 45; ++i) untaken << OP_NOP;
+        BOOST_CHECK_EQUAL(UntakenCharge(untaken), 0U);
+        untaken << OP_NOP;
+        BOOST_CHECK_EQUAL(UntakenCharge(untaken), 1U);
+    }
+    {
+        CScript untaken;
+        for (size_t i = 0; i < 30; ++i) untaken << OP_TOALTSTACK << OP_FROMALTSTACK << OP_ADD;
+        BOOST_CHECK_EQUAL(UntakenCharge(untaken), 90U - ExecutedDataTracer::UNTAKEN_OPCODE_BUDGET);
+    }
+}
+
+BOOST_AUTO_TEST_CASE(accounting_untaken_pkh_allowance_needs_the_shape)
+{
+    const uint32_t cap{ExecutedDataTracer::KEY_LOCK_ALLOWANCE};
+    auto hashes = [&](size_t n, auto&& wrap) {
+        CScript out;
+        for (size_t i = 0; i < n; ++i) wrap(out, Bytes(20, static_cast<unsigned char>(1 + i)));
+        return out;
+    };
+    // Random 20 byte hashes without the shape stay at the ten shared slots, and 21 bytes each after them.
+    BOOST_CHECK_EQUAL(UntakenCharge(hashes(16, [](CScript& s, const valtype& h) { s << OP_HASH160 << h << OP_EQUALVERIFY; })), (16U - cap) * 21U);
+    BOOST_CHECK_EQUAL(UntakenCharge(hashes(16, [](CScript& s, const valtype& h) { s << OP_DUP << OP_HASH160 << h << OP_EQUAL; })), (16U - cap) * 21U);
+    // Any extra opcode inside the shape breaks it, and a different order does too.
+    BOOST_CHECK_EQUAL(UntakenCharge(hashes(16, [](CScript& s, const valtype& h) { s << OP_DUP << OP_HASH160 << h << OP_EQUALVERIFY << OP_NOP << OP_CHECKSIG; })), (16U - cap) * 21U);
+    BOOST_CHECK_EQUAL(UntakenCharge(hashes(16, [](CScript& s, const valtype& h) { s << OP_DUP << OP_NOP << OP_HASH160 << h << OP_EQUALVERIFY << OP_CHECKSIG; })), (16U - cap) * 21U);
+    BOOST_CHECK_EQUAL(UntakenCharge(hashes(16, [](CScript& s, const valtype& h) { s << OP_DUP << OP_HASH160 << h << OP_EQUALVERIFY << OP_CHECKSIGADD; })), (16U - cap) * 21U);
+    BOOST_CHECK_EQUAL(UntakenCharge(hashes(16, [](CScript& s, const valtype& h) { s << OP_HASH160 << OP_DUP << h << OP_EQUALVERIFY << OP_CHECKSIG; })), (16U - cap) * 21U);
+    // The hash has to be 20 bytes, and a push of 20 in the longer forms is not a direct push.
+    BOOST_CHECK_EQUAL(UntakenCharge(hashes(16, [](CScript& s, const valtype& h) { s << OP_DUP << OP_HASH160 << Bytes(21, h[0]) << OP_EQUALVERIFY << OP_CHECKSIG; })), 16U * 22U);
+    BOOST_CHECK_EQUAL(UntakenCharge(hashes(16, [](CScript& s, const valtype& h) {
+        s << OP_DUP << OP_HASH160;
+        s.push_back(OP_PUSHDATA1);
+        s.push_back(20);
+        s.insert(s.end(), h.begin(), h.end());
+        s << OP_EQUALVERIFY << OP_CHECKSIG;
+    })), (16U - cap) * 22U);
+    // Junk opcodes between the slots are not free: the four opcodes of a slot are, nothing around them. The
+    // 45 bytes of glue and 80 no-ops are 125 opcode bytes against a budget of 80.
+    {
+        CScript untaken{PkhRun(16, 1)};
+        for (size_t i = 0; i < 80; ++i) untaken << OP_NOP;
+        BOOST_CHECK_EQUAL(UntakenCharge(untaken), 125U - ExecutedDataTracer::UNTAKEN_OPCODE_BUDGET);
+    }
+    // The shape that executes is no different from any executed code: it is not charged, and it takes no
+    // slot from the code that did not run.
+    {
+        CScript script = CScript() << OP_IF;
+        const CScript untaken{PkhRun(16, 1)};
+        script.insert(script.end(), untaken.begin(), untaken.end());
+        script << OP_ENDIF << OP_DUP << OP_HASH160 << Hash160(Key(2)) << OP_EQUALVERIFY << OP_CHECKSIG;
+        BOOST_CHECK_EQUAL(ChargeSpend(CScript(), Wsh(script), Wit({Sig(), Key(2), {}}, script)).extra.bytes, 0U);
+    }
+}
+
 BOOST_AUTO_TEST_CASE(accounting_untaken_opcode_bytes_are_budgeted)
 {
     // Opcodes that never ran name a byte each. 80 are free (UNTAKEN_OPCODE_BUDGET), the rest are charged.
@@ -1280,6 +1603,36 @@ BOOST_AUTO_TEST_CASE(small_credit_budget_is_not_spent_on_the_witness_program)
         script << Key(1) << OP_CHECKSIG;
         const auto c = ChargeSpend(CScript(), Wsh(script), Wit(items, script));
         BOOST_CHECK_EQUAL(c.extra.bytes, n - ExecutedDataTracer::SMALL_CREDIT_BUDGET);
+    }
+}
+
+BOOST_AUTO_TEST_CASE(uncompressed_key_hash_lock_is_no_key_outside_legacy_script)
+{
+    // Segwit v0 checks only compressed keys under the standard flags, so a 65 byte value hashed against a
+    // 20 byte constant there is a plain hash lock (credit capped at LOCK_CREDIT_CAP), not a key named by
+    // its hash. A 33 byte one still is, and so is a 65 byte one in legacy P2SH.
+    for (const size_t len : {size_t{33}, size_t{65}}) {
+        const valtype value{Bytes(len, 0x04)};
+        const CScript script = CScript() << OP_HASH160 << Hash160(value) << OP_EQUALVERIFY << OP_1;
+        const auto wsh = ChargeSpend(CScript(), Wsh(script), Wit({value}, script));
+        BOOST_CHECK_EQUAL(wsh.extra.bytes, len > ExecutedDataTracer::LOCK_CREDIT_CAP ? len - ExecutedDataTracer::LOCK_CREDIT_CAP : 0U);
+
+        const valtype redeem(script.begin(), script.end());
+        const CScript spk = CScript() << OP_HASH160 << Hash160(redeem) << OP_EQUAL;
+        const auto p2sh = ChargeSpend(CScript() << value << redeem, spk, CScriptWitness());
+        BOOST_CHECK_EQUAL(p2sh.extra.bytes, 0U);
+
+        // P2SH-wrapped P2WSH runs the same witness script, so it is charged like P2WSH
+        const CScript program{Wsh(script)};
+        const valtype program_bytes(program.begin(), program.end());
+        const CScript wrapped = CScript() << OP_HASH160 << Hash160(program_bytes) << OP_EQUAL;
+        const auto sh_wsh = ChargeSpend(CScript() << program_bytes, wrapped, Wit({value}, script));
+        BOOST_CHECK_EQUAL(sh_wsh.extra.bytes, wsh.extra.bytes);
+
+        // Tapscript takes neither size of key, so both are ordinary hash locks there
+        const auto tap = TraceTap(script, {value});
+        REQUIRE_TRACED(tap);
+        BOOST_CHECK_EQUAL(tap.ledger.TotalDataBytes(), len > ExecutedDataTracer::LOCK_CREDIT_CAP ? len - ExecutedDataTracer::LOCK_CREDIT_CAP : 0U);
     }
 }
 
