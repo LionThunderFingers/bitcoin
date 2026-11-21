@@ -224,6 +224,9 @@ ExecutedDataTracer::Ledger ExecutedDataTracer::Finish(uint32_t lock_allowance) c
     for (size_t s = 0; s < m_sources.size(); ++s) want[s] = m_small_credit[s];
     for (const auto& [s, credit] : small) want[s] = std::max(want[s], Cap(credit, m_sources[s].len));
     for (size_t s = 0; s < m_sources.size(); ++s) {
+        // What is not part of the spending transaction, such as the witness program push of the
+        // scriptPubKey, is never charged, so it must not spend the budget either.
+        if (!m_sources[s].chargeable || m_sources[s].code) continue;
         if (want[s] <= l.credited[s]) continue;
         const uint32_t increase{want[s] - l.credited[s]};
         if (l.small_credit_used + increase > SMALL_CREDIT_BUDGET) continue;

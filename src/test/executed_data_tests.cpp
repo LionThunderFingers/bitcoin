@@ -1262,4 +1262,20 @@ BOOST_AUTO_TEST_CASE(random_scripts_never_break_the_model)
     BOOST_CHECK_GT(completed, 100U);
 }
 
+BOOST_AUTO_TEST_CASE(small_credit_budget_is_not_spent_on_the_witness_program)
+{
+    // The witness program push of the scriptPubKey is not part of the spending transaction and is never
+    // charged, so a full spend has all of SMALL_CREDIT_BUDGET for its own small values: 64 one-byte
+    // operands are free, and every one past them is charged.
+    for (const unsigned n : {64U, 66U}) {
+        std::vector<valtype> items{Sig()};
+        for (unsigned i = 0; i < n; ++i) items.push_back(Bytes(1, static_cast<unsigned char>(i + 1)));
+        CScript script;
+        for (unsigned i = 0; i < n / 2; ++i) script << OP_ADD << OP_DROP;
+        script << Key(1) << OP_CHECKSIG;
+        const auto c = ChargeSpend(CScript(), Wsh(script), Wit(items, script));
+        BOOST_CHECK_EQUAL(c.extra.bytes, n - ExecutedDataTracer::SMALL_CREDIT_BUDGET);
+    }
+}
+
 BOOST_AUTO_TEST_SUITE_END()
