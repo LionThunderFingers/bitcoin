@@ -348,10 +348,30 @@ ExecutedDataTracer::Ledger ExecutedDataTracer::Finish(uint32_t lock_allowance) c
     l.key_lock_slots_left = KEY_LOCK_ALLOWANCE - static_cast<uint32_t>(std::min<size_t>(key_locks.size(), KEY_LOCK_ALLOWANCE));
     // The largest credits win, so the outcome does not depend on the order the locks ran in.
     std::sort(ranked.begin(), ranked.end(), [](const auto& a, const auto& b) { return a.first != b.first ? a.first > b.first : a.second < b.second; });
-    for (size_t i = 0; i < ranked.size() && i < lock_allowance; ++i) {
+    const size_t slots{std::min<size_t>(ranked.size(), lock_allowance)};
+    // One lock of the input may take LOCK_CREDIT_CAP. Give it to the lock the larger cap is worth most to,
+    // which for a lock whose digest is 32 bytes or fewer is the one with the longest preimage. Picking the
+    // highest-ranked lock instead would charge a 40 byte lock beside a 32 byte one for no reason. On a tie
+    // the highest-ranked lock keeps it, so the outcome does not depend on the order the locks ran in.
+    const auto gain_of = [&](const uint32_t s) {
+        uint32_t gain{Cap(m_sources[s].len, LOCK_CREDIT_CAP) - Cap(m_sources[s].len, LOCK_CREDIT_CAP_OTHER)};
+        groups[s].constants.ForEach([&](size_t c) { gain += Cap(m_sources[c].len, LOCK_CREDIT_CAP) - Cap(m_sources[c].len, LOCK_CREDIT_CAP_OTHER); });
+        return gain;
+    };
+    size_t first{0};
+    uint32_t best_gain{0};
+    for (size_t i = 0; i < slots; ++i) {
+        const uint32_t gain{gain_of(ranked[i].second)};
+        if (i == 0 || gain > best_gain) {
+            best_gain = gain;
+            first = i;
+        }
+    }
+    for (size_t i = 0; i < slots; ++i) {
         const uint32_t s{ranked[i].second};
-        grant(s, LOCK_CREDIT_CAP);
-        groups[s].constants.ForEach([&](size_t c) { grant(static_cast<uint32_t>(c), LOCK_CREDIT_CAP); });
+        const uint32_t cap{i == first ? LOCK_CREDIT_CAP : LOCK_CREDIT_CAP_OTHER};
+        grant(s, cap);
+        groups[s].constants.ForEach([&](size_t c) { grant(static_cast<uint32_t>(c), cap); });
         ++l.lock_slots_used;
     }
     l.lock_slots_left = lock_allowance - l.lock_slots_used;
@@ -1035,7 +1055,14 @@ void ExecutedDataTracer::Apply(const Real& stack)
             if (a.form == Form::SOURCE) {
                 r.form = Form::HASHED;
                 r.src = a.src;
-                r.key_hash = op == OP_HASH160 && (m_sources[a.src].len == 33 || m_sources[a.src].len == 65);
+                // Under the standard flags a segwit v0 signature check takes only a compressed key
+                // (WITNESS_PUBKEYTYPE) and a tapscript one no 33 or 65 byte key at all
+                // (DISCOURAGE_UPGRADABLE_PUBKEYTYPE), even with an empty signature. So a 65 byte source has
+                // the shape of an honest key only in legacy script, and a 33 byte one everywhere but tapscript.
+                const uint32_t key_len{m_sources[a.src].len};
+                const SigVersion sigversion{m_runs[m_run_index].sigversion};
+                r.key_hash = op == OP_HASH160 && ((key_len == 33 && sigversion != SigVersion::TAPSCRIPT) ||
+                                                  (key_len == 65 && sigversion == SigVersion::BASE));
             }
             s.push_back(std::move(r));
             derived_top = true;
@@ -1162,6 +1189,22 @@ bool InRanges(const std::vector<std::pair<size_t, size_t>>& ranges, size_t offse
 {
     return std::any_of(ranges.begin(), ranges.end(), [&](const auto& r) { return offset >= r.first && offset < r.second; });
 }
+
+//! Whether ops[i..i+4] is DUP HASH160 <20 bytes> EQUALVERIFY CHECKSIG (or CHECKSIGVERIFY), the pk_h of miniscript,
+//! none of it executed and none of it counted by the static rules. ops[i] is the DUP.
+template <typename StaticCounted>
+bool IsUntakenPkh(const std::vector<ScriptOp>& ops, size_t i, const std::vector<uint32_t>& executed, StaticCounted&& counted)
+{
+    if (i + 5 > ops.size()) return false;
+    if (ops[i].opcode != OP_DUP || ops[i + 1].opcode != OP_HASH160 || ops[i + 3].opcode != OP_EQUALVERIFY) return false;
+    if (ops[i + 4].opcode != OP_CHECKSIG && ops[i + 4].opcode != OP_CHECKSIGVERIFY) return false;
+    // A direct push of 20 bytes, not a longer push form that happens to hold 20.
+    if (ops[i + 2].opcode != 20 || ops[i + 2].data.size() != 20) return false;
+    for (size_t k = i; k < i + 5; ++k) {
+        if (std::binary_search(executed.begin(), executed.end(), static_cast<uint32_t>(ops[k].begin)) || counted(k)) return false;
+    }
+    return true;
+}
 } // namespace
 
 size_t TraceableInputBytes(const CTxIn& txin)
@@ -1241,6 +1284,7 @@ ExecutedDataCharge ExecutedDataBytes(const CTxIn& txin, const CScript& spent_scr
     uint32_t key_slots_left{l.key_lock_slots_left};
     uint32_t number_bytes_left{ExecutedDataTracer::UNTAKEN_NUMBER_BUDGET};
     uint32_t opcode_bytes_left{ExecutedDataTracer::UNTAKEN_OPCODE_BUDGET};
+    uint32_t pkh_slots_left{ExecutedDataTracer::UNTAKEN_PKH_ALLOWANCE};
     for (size_t r = 0; r < l.runs.size(); ++r) {
         const auto& run{l.runs[r]};
         if (run.kind != ScriptRunKind::REDEEMSCRIPT && run.kind != ScriptRunKind::WITNESS_V0_SCRIPT && run.kind != ScriptRunKind::TAPSCRIPT) continue;
@@ -1275,11 +1319,30 @@ ExecutedDataCharge ExecutedDataBytes(const CTxIn& txin, const CScript& spent_scr
             if (op.opcode == OP_HASH160 || op.opcode == OP_RIPEMD160) hashes160 = true;
             if (op.opcode == OP_SHA256 || op.opcode == OP_HASH256) hashes256 = true;
         }
+        // The ops of the pk_h shapes that got a free slot: nothing of them is charged.
+        std::vector<bool> pkh_free(ops.size(), false);
         for (size_t i = 0; i < ops.size(); ++i) {
             const ScriptOp& op{ops[i]};
             if (std::binary_search(run.executed.begin(), run.executed.end(), static_cast<uint32_t>(op.begin))) continue;
+            if (pkh_free[i]) continue;
             const bool broken{op.opcode == OP_INVALIDOPCODE};
             const uint64_t bytes{op.end - op.begin};
+            if (op.opcode == OP_DUP && IsUntakenPkh(ops, i, run.executed, [&](size_t k) { return counted_by_static(static_cast<uint32_t>(r), static_cast<uint32_t>(ops[k].begin)); })) {
+                // A key named by its hash, written as miniscript writes it. It takes a slot of its own first, and
+                // then one of the slots it shares with every other untaken hash of that size.
+                bool free_slot{true};
+                if (pkh_slots_left > 0) {
+                    --pkh_slots_left;
+                } else if (key_slots_left > 0) {
+                    --key_slots_left;
+                } else {
+                    free_slot = false;
+                }
+                if (free_slot) {
+                    for (size_t k = i; k < i + 5; ++k) pkh_free[k] = true;
+                    continue;
+                }
+            }
             // A byte inside a range the static rules counted is paid for by that rule alone, so it may not
             // spend the budgets an honest untaken branch draws on either. The dead region of an envelope is
             // as large as the script likes: letting it exhaust them would leave the honest branch, whose

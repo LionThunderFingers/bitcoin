@@ -99,8 +99,22 @@ public:
     //! credit apart from LOCK_ALLOWANCE. An honest thresh can hold many keys it does not sign with, and
     //! each is named by a hash. Ten matches the unproven public keys one input may carry for free (PR1).
     static constexpr uint32_t KEY_LOCK_ALLOWANCE{10};
-    //! A hash lock credits at most this much of its witness-side source and of each constant.
-    static constexpr uint32_t LOCK_CREDIT_CAP{32};
+    //! Keys named by their hash that code which never ran may hold for free, beyond the KEY_LOCK_ALLOWANCE slots they
+    //! share with the executed pk_h locks, when each is written as miniscript writes a pk_h:
+    //! DUP HASH160 <20 bytes> EQUALVERIFY CHECKSIG (or CHECKSIGVERIFY). A decaying multisig keeps a recovery path
+    //! of that shape for every key it can fall back to, and an honest one has more than ten of them; the shape
+    //! is what keeps the allowance from being a free 20 byte push for anything else. The four opcodes of the shape
+    //! of a slot that is free do not draw on UNTAKEN_OPCODE_BUDGET either. A slot past the allowance is charged
+    //! as any other untaken push.
+    static constexpr uint32_t UNTAKEN_PKH_ALLOWANCE{6};
+    //! A hash lock credits at most this much of its witness-side source and of each constant. Most preimages
+    //! are 32 bytes, but honest ones of 64 bytes exist (crc-20 hash locks on mainnet). The constants of a hash
+    //! lock are digests of 32 bytes at most, so for them the cap changes nothing.
+    static constexpr uint32_t LOCK_CREDIT_CAP{64};
+    //! Only one lock of an input, the one the larger cap is worth most to, may take LOCK_CREDIT_CAP. Honest hash
+    //! locks with preimages past 32 bytes (crc-20, the 64 and 65 byte ones on mainnet) are one per input, and three
+    //! locks of 64 bytes are 192 free bytes an input. The others credit at most this much.
+    static constexpr uint32_t LOCK_CREDIT_CAP_OTHER{32};
     //! Total bytes of small-value credit (counts, lock times, depths, raw conditions, numeric
     //! operands) one input may use. Calibrate on the corpus.
     static constexpr uint32_t SMALL_CREDIT_BUDGET{64};
