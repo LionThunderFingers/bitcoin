@@ -99,8 +99,28 @@ public:
     //! credit apart from LOCK_ALLOWANCE. An honest thresh can hold many keys it does not sign with, and
     //! each is named by a hash. Ten matches the unproven public keys one input may carry for free (PR1).
     static constexpr uint32_t KEY_LOCK_ALLOWANCE{10};
-    //! A hash lock credits at most this much of its witness-side source and of each constant.
-    static constexpr uint32_t LOCK_CREDIT_CAP{32};
+    //! Keys named by their hash that code which never ran may hold for free, beyond the KEY_LOCK_ALLOWANCE slots they
+    //! share with the executed pk_h locks, when each is written as miniscript writes a pk_h:
+    //! DUP HASH160 <20 bytes> EQUALVERIFY CHECKSIG (or CHECKSIGVERIFY). A decaying multisig keeps a recovery path
+    //! of that shape for every key it can fall back to, and an honest one has more than ten of them; the shape
+    //! is what keeps the allowance from being a free 20 byte push for anything else. The four opcodes of the shape
+    //! of a slot that is free do not draw on UNTAKEN_OPCODE_BUDGET either. A slot past the allowance is charged
+    //! as any other untaken push.
+    static constexpr uint32_t UNTAKEN_PKH_ALLOWANCE{6};
+    //! A hash lock credits at most this much of its witness-side source. Most preimages are 32 bytes, but honest
+    //! ones of 64 bytes exist (crc-20 hash locks on mainnet).
+    static constexpr uint32_t LOCK_CREDIT_CAP{64};
+    //! A hash lock credits at most this much of the script constant it compares with. The constant of a hash
+    //! lock is a digest of 32 bytes at most, so for an honest lock the cap changes nothing. The constant must
+    //! also be a single script push: a value computed from several pushes does not count, or a chain of
+    //! comparisons (<c1> <c2> EQUAL <c3> EQUAL ...) would credit every link as the constant of one lock.
+    //! A comparison that fails unlocks nothing: a witness item none of whose locks held is not credited, and
+    //! of its failed comparisons only the first against a hashed witness side credits its constant.
+    static constexpr uint32_t LOCK_CONSTANT_CREDIT_CAP{32};
+    //! Only one lock of an input, the one the larger cap is worth most to, may take LOCK_CREDIT_CAP. Honest hash
+    //! locks with preimages past 32 bytes (crc-20, the 64 and 65 byte ones on mainnet) are one per input, and three
+    //! locks of 64 bytes are 192 free bytes an input. The others credit at most this much.
+    static constexpr uint32_t LOCK_CREDIT_CAP_OTHER{32};
     //! Total bytes of small-value credit (counts, lock times, depths, raw conditions, numeric
     //! operands) one input may use. Calibrate on the corpus.
     static constexpr uint32_t SMALL_CREDIT_BUDGET{64};
@@ -226,6 +246,7 @@ private:
         BitSet constants;    //!< sources of the constant side
         bool true_result;    //!< the comparison held
         bool key_hash;       //!< the witness side is HASH160 of a key-sized source
+        bool hashed;         //!< the witness side is a hash of its source
     };
 
     using Stack = std::vector<Elem>;
@@ -240,6 +261,7 @@ private:
     void FullCredit(const Elem& e);
     void Decide(const Elem& e);
     bool IsConst(const Elem& e) const;
+    bool IsLockConstant(const Elem& e) const;
     bool SingleInitial(const Elem& e) const;
     bool HasInitial(const Elem& e) const;
     void Join(Elem& into, const Elem& e);
