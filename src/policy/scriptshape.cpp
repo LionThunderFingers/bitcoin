@@ -407,6 +407,24 @@ bool IsSignature(const std::vector<unsigned char>& item, Kind kind)
     return n >= 9 && n <= 73 && item[0] == 0x30 && size_t(item[1]) + 3 == n && item[2] == 0x02;
 }
 
+//! A public key as a witness item, for a key-hash check: compressed in P2WSH, x-only in tapscript. Not in P2SH, where
+//! the keys sit in the scriptSig and are never checked against the keys a signature verified against.
+bool IsWitnessKey(const std::vector<unsigned char>& item, Kind kind)
+{
+    if (kind == Kind::TAPSCRIPT) return item.size() == 32;
+    return kind == Kind::P2WSH && item.size() == 33 && (item[0] == 0x02 || item[0] == 0x03);
+}
+
+//! Keys the script keeps for a signature check after hashing them: `OP_DUP OP_HASH160 <20 bytes>`.
+size_t KeyHashChecks(const Ops& ops)
+{
+    size_t n{0};
+    for (size_t i{0}; i + 2 < ops.size(); ++i) {
+        if (ops[i].op == OP_DUP && ops[i + 1].op == OP_HASH160 && ops[i + 2].IsPushOf(20)) ++n;
+    }
+    return n;
+}
+
 //! Every witness item must be something a script consumes: a signature, a key, a preimage (any size up to a BIP340
 //! signature's, since a hash check without a size guard takes any), a small number or nothing. Which of these the
 //! budget treats as a signature is the kind's call (IsSignature); the rest are witness bytes it counts.
@@ -542,7 +560,7 @@ Match Classify(const Ops& ops, Kind kind, int depth)
 
 } // namespace
 
-Analysis Analyze(const CScript& script, Kind kind, const std::vector<std::vector<unsigned char>>& items, unsigned int allowance)
+Analysis Analyze(const CScript& script, Kind kind, const std::vector<std::vector<unsigned char>>& items, unsigned int allowance, const VerifiedKeys* verified_keys)
 {
     Analysis a;
     Ops ops;
@@ -556,15 +574,23 @@ Analysis Analyze(const CScript& script, Kind kind, const std::vector<std::vector
     // the anchor and the bare timelock are spent with nothing
     if ((m.shape == "anchor-true" || m.shape == "anyone-after-timelock") && !items.empty()) a.known = false;
 
-    // Signatures prove one field each, as far as the script can check them. Other items (preimages, keys for hashed
-    // fields, signature-shaped items past that capacity) prove one each as well while they fit in the free witness
-    // bytes, so a hash chain cannot buy proofs with payload; selectors and numbers prove nothing.
-    const size_t capacity{SignatureCapacity(ops)};
-    size_t witness_bytes{0}, signatures{0};
+    // Signatures prove one field each, as far as the script can check them. A key a signature verified against proves
+    // one too and carries no chosen bytes, so it is not witness bytes: one per signature, among the keys the script
+    // hashes for a signature check, and once the scripts have run only a key that verified. Other items (preimages,
+    // keys nothing signed for, signature-shaped items past that capacity) prove one each as well while they fit in the
+    // free witness bytes, so a hash chain cannot buy proofs with payload; selectors and numbers prove nothing.
+    size_t credit{0};
+    for (const auto& item : items) credit += IsSignature(item, kind);
+    credit = std::min(credit, SignatureCapacity(ops));
+    const size_t key_credit{std::min(credit, KeyHashChecks(ops))};
+    size_t witness_bytes{0}, signatures{0}, signing_keys{0};
     for (const auto& item : items) {
         if (!TypedItem(item)) a.items_typed = false;
-        if (signatures < capacity && IsSignature(item, kind)) {
+        if (signatures < credit && IsSignature(item, kind)) {
             ++signatures;
+            ++a.proven;
+        } else if (signing_keys < key_credit && IsWitnessKey(item, kind) && (!verified_keys || verified_keys->count(item))) {
+            ++signing_keys;
             ++a.proven;
         } else if (item.size() > 4) {
             witness_bytes += item.size();
@@ -647,12 +673,15 @@ std::optional<Revealed> RevealedScript(const CScript& prev_spk, const CTxIn& txi
     return std::nullopt; // bare output scripts: keys, pkh, bare multisig
 }
 
-size_t FieldBudgetBytes(const CScript& prev_spk, const CTxIn& txin)
+size_t FieldBudgetBytes(const CScript& prev_spk, const CTxIn& txin, const VerifiedKeys* verified_keys)
 {
     const auto revealed{RevealedScript(prev_spk, txin)};
     if (!revealed) return 0;
     const Analysis a{Analyze(revealed->script, revealed->kind, revealed->items, g_unproven_field_allowance)};
-    return a.known ? a.data_bytes : 0;
+    if (!a.known) return 0;
+    if (!verified_keys) return a.data_bytes;
+    // What verified replaces the guess. As with the unproven-pubkey count, the larger stands, so the recount only adds.
+    return std::max(a.data_bytes, Analyze(revealed->script, revealed->kind, revealed->items, g_unproven_field_allowance, verified_keys).data_bytes);
 }
 
 } // namespace scriptshape

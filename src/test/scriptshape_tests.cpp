@@ -164,6 +164,54 @@ BOOST_AUTO_TEST_CASE(input_hook)
     BOOST_CHECK(!RevealedScript(GetScriptForDestination(WitnessV0KeyHash(CKeyID{})), keyspend).has_value());
 }
 
+BOOST_AUTO_TEST_CASE(verified_keys_are_not_witness_bytes)
+{
+    // Input 0 of mainnet 24da1028593d4109a28561d6d71edb24b021d9cd5802a15a71b8701568c0054d: a miniscript vault whose
+    // pkh() fragments reveal three keys, two of which sign. 99 bytes of keys used to count 33 past the free 66.
+    const auto script_24da{ParseHex("5221027d58d48d87a77456a94cf85897a269560748bdcec31949cc8c859b3aa3787efe210394740e9aaa1faee42c8d0722b693d3917b236c4f114555fdf20082b0e0f63e6b21039a84f56c0dba53c62618b6209a7df6bd26d50524fd38d396c1d3fa0161fe142753ae6476a914f668a3a9130a77c1064833f9c36a89411502560f88ac6b76a914bfa0673214d14ac88d3910461342e58785c5862e88ac6c936b76a91446b6db6649feb3c91f55e0f00977da475f781ebf88ac6c93528804004e656ab1676376a914ca56c858651b241a40386c64ad63147cb6eeb39188ad0480fa296ab1672103e24e312f53aeaa59a3e3e080b168689c871d4b2f33b54781ef2b97d9116d1726ac7c2102611a65d7c856ba335b445adb3b5e27a128ef1d3f9f1089d81c495362e2f6969fac937c21020a71a5efc3c89fbc56c4ddeb6970d4019f558f7c63e40c5880a31c51606f3c0aac937c6300670400a25d69b168929352876868")};
+    const Item unsigned_24da{ParseHex("02a1e5c330278c376e4cb07f1213aa946f1057de0fa85cbe4304938790574c631e")};
+    const Item signer1_24da{ParseHex("03b049a1cf30e8a3cd9ed24123f3b0cda613d53224d9fefd464258f2dbce90b57a")};
+    const Item signer2_24da{ParseHex("0240380d29cc0b2a6f2c68b86d99cad51db5e474541e17333e70a5e590bb1ee35e")};
+    const Items items_24da{Item{}, unsigned_24da, Der(), signer1_24da, Der(), signer2_24da, Item{}, Item{}, Item{}};
+    const CScript s24da(script_24da.begin(), script_24da.end());
+    // Before the scripts run, one revealed key per signature is taken to be the one it verified against.
+    Analysis a{Analyze(s24da, Kind::P2WSH, items_24da, 5)};
+    BOOST_CHECK(a.known);
+    BOOST_CHECK_EQUAL(a.data_bytes, 0U);
+    // After, the keys that verified are left out: the third key is 33 bytes, within the free 66.
+    const VerifiedKeys signed_24da{signer1_24da, signer2_24da};
+    BOOST_CHECK_EQUAL(Analyze(s24da, Kind::P2WSH, items_24da, 5, &signed_24da).data_bytes, 0U);
+    // Keys that verified nothing are witness bytes like any other: 99 bytes, 33 past the free 66.
+    const VerifiedKeys none;
+    BOOST_CHECK_EQUAL(Analyze(s24da, Kind::P2WSH, items_24da, 5, &none).data_bytes, 33U);
+
+    // Input 0 of mainnet e349492a18157519e7559d182b7b67de4cd0352fa7644978586a49a74e6c7efa: three keys revealed, one signs.
+    const auto script_e349{ParseHex("52210210582ed3c89aa3091530d152363e8dd08be3f0ed22d46af0e2c81f49029ca7dc210235dab66303a3fb99619e377fdab44ea233380bfc97b60d57aad663bbfcb913c121034a0605bad989c330eedaa309bf3afc830b41808b7afdc2cf002bc140e6df68af53ae736476a914b88bfd5456643347509b692c2ca70274e98e9aba88ac6b76a91406fb9aefedc7af04af605f4002689e10ee4201c388ac6c936b76a9140d10f0a9e74060c3e8108858998a6d2dcfb66af388ac6c93518853b268")};
+    const Item signer_e349{ParseHex("0271df6b87edadd73e7887b82f257f59a242682fe3ea119213832c6e7708ad18ca")};
+    const Items items_e349{Der(), signer_e349, Item{}, ParseHex("033c77c91ba85ecccf47ef6ab0730d0db20ab6877a1380b5e3ab5b661100c6bc66"), Item{},
+                           ParseHex("02403e413ae915964eb362b3a58d41557b27e5e982bb964376c8db7a4f6e253090"), Item{}, Item{}, Item{}};
+    const CScript se349(script_e349.begin(), script_e349.end());
+    CTxIn txin;
+    txin.scriptWitness.stack = items_e349;
+    txin.scriptWitness.stack.emplace_back(script_e349.begin(), script_e349.end());
+    const CScript spk{GetScriptForDestination(WitnessV0ScriptHash(se349))};
+    BOOST_CHECK_EQUAL(FieldBudgetBytes(spk, txin), 0U);
+    const VerifiedKeys signed_e349{signer_e349};
+    BOOST_CHECK_EQUAL(FieldBudgetBytes(spk, txin, &signed_e349), 0U);
+    // The recount charges the larger of the guess and what verified, so a key that signed nothing is still counted.
+    BOOST_CHECK_EQUAL(FieldBudgetBytes(spk, txin, &none), 33U);
+
+    // Keys given to hash checks are preimages, not keys a signature verified against, whatever the set holds: the
+    // script hashes none of them for a signature check, so they stay witness bytes.
+    CScript pkh_chain;
+    for (int i = 1; i <= 3; ++i) pkh_chain << OP_HASH160 << Hash20(i) << OP_EQUALVERIFY;
+    pkh_chain << Key33(9) << OP_CHECKSIG;
+    const Items chain_items{Der(), Key33(1), Key33(2), Key33(3)};
+    BOOST_CHECK_EQUAL(Analyze(pkh_chain, Kind::P2WSH, chain_items, 5).data_bytes, 3U * 33U - 66U);
+    const VerifiedKeys all{Key33(1), Key33(2), Key33(3), Key33(9)};
+    BOOST_CHECK_EQUAL(Analyze(pkh_chain, Kind::P2WSH, chain_items, 5, &all).data_bytes, 3U * 33U - 66U);
+}
+
 BOOST_AUTO_TEST_CASE(fee_weight_charges_the_stricter_count)
 {
     // A 1-of-12 at allowance 10: #422's unproven-key count and the field budget each charge 33 bytes, for the same

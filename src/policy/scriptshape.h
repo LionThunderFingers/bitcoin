@@ -49,8 +49,12 @@ struct Analysis {
     size_t data_bytes{0};       //!< bytes of fields past the allowance plus template data pushes
 };
 
-/** Classify one revealed script with the witness items it consumes (script, control block and annex left out). */
-Analysis Analyze(const CScript& script, Kind kind, const std::vector<std::vector<unsigned char>>& items, unsigned int allowance);
+/**
+ * Classify one revealed script with the witness items it consumes (script, control block and annex left out).
+ * verified_keys, once the scripts have run, are the keys a signature verified against in this input; without them
+ * the keys are guessed from the script and the witness.
+ */
+Analysis Analyze(const CScript& script, Kind kind, const std::vector<std::vector<unsigned char>>& items, unsigned int allowance, const VerifiedKeys* verified_keys = nullptr);
 
 struct Revealed {
     CScript script;
@@ -61,8 +65,11 @@ struct Revealed {
 /** The script an input reveals and the items it consumes; nullopt for key spends and bare output scripts. */
 std::optional<Revealed> RevealedScript(const CScript& prev_spk, const CTxIn& txin);
 
-/** Datacarrier bytes the field budget charges for one input; 0 for key spends and unknown shapes. */
-size_t FieldBudgetBytes(const CScript& prev_spk, const CTxIn& txin);
+/**
+ * Datacarrier bytes the field budget charges for one input; 0 for key spends and unknown shapes. With the keys a
+ * signature verified against in this input, the larger of the guessed and the verified charge.
+ */
+size_t FieldBudgetBytes(const CScript& prev_spk, const CTxIn& txin, const VerifiedKeys* verified_keys = nullptr);
 
 /** Reason suffixes used by the policy checks. */
 inline constexpr const char* REJECT_UNKNOWN{"script-unknown"};
