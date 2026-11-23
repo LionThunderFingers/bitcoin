@@ -582,6 +582,19 @@ Analysis Analyze(const CScript& script, Kind kind, const std::vector<std::vector
     size_t credit{0};
     for (const auto& item : items) credit += IsSignature(item, kind);
     credit = std::min(credit, SignatureCapacity(ops));
+    // Once the scripts have run, no more signatures than pushes of a key one verified against, as the unproven-pubkey
+    // count credits them: an item merely shaped like a signature, or a check in a branch the spend does not take,
+    // proves nothing.
+    if (verified_keys) {
+        size_t verified{0};
+        for (const Op& o : ops) verified += IsKeyPush(o, kind) && verified_keys->count(o.data);
+        // A key in the witness counts only as far as the script hashes keys for a signature check: a further copy of
+        // a key that verified would otherwise buy credit for one more signature-shaped item.
+        size_t witness_keys{0};
+        for (const auto& item : items) witness_keys += IsWitnessKey(item, kind) && verified_keys->count(item);
+        verified += std::min(witness_keys, KeyHashChecks(ops));
+        credit = std::min(credit, verified);
+    }
     const size_t key_credit{std::min(credit, KeyHashChecks(ops))};
     size_t witness_bytes{0}, signatures{0}, signing_keys{0};
     for (const auto& item : items) {

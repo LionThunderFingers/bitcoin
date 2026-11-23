@@ -181,9 +181,11 @@ BOOST_AUTO_TEST_CASE(verified_keys_are_not_witness_bytes)
     // After, the keys that verified are left out: the third key is 33 bytes, within the free 66.
     const VerifiedKeys signed_24da{signer1_24da, signer2_24da};
     BOOST_CHECK_EQUAL(Analyze(s24da, Kind::P2WSH, items_24da, 5, &signed_24da).data_bytes, 0U);
-    // Keys that verified nothing are witness bytes like any other: 99 bytes, 33 past the free 66.
-    const VerifiedKeys none;
-    BOOST_CHECK_EQUAL(Analyze(s24da, Kind::P2WSH, items_24da, 5, &none).data_bytes, 33U);
+    // Had the two signatures verified against two of the script's own keys, the revealed keys would have verified
+    // nothing, and they are witness bytes like any other: 99 bytes, 33 past the free 66.
+    const VerifiedKeys script_keys_24da{ParseHex("027d58d48d87a77456a94cf85897a269560748bdcec31949cc8c859b3aa3787efe"),
+                                        ParseHex("0394740e9aaa1faee42c8d0722b693d3917b236c4f114555fdf20082b0e0f63e6b")};
+    BOOST_CHECK_EQUAL(Analyze(s24da, Kind::P2WSH, items_24da, 5, &script_keys_24da).data_bytes, 33U);
 
     // Input 0 of mainnet e349492a18157519e7559d182b7b67de4cd0352fa7644978586a49a74e6c7efa: three keys revealed, one signs.
     const auto script_e349{ParseHex("52210210582ed3c89aa3091530d152363e8dd08be3f0ed22d46af0e2c81f49029ca7dc210235dab66303a3fb99619e377fdab44ea233380bfc97b60d57aad663bbfcb913c121034a0605bad989c330eedaa309bf3afc830b41808b7afdc2cf002bc140e6df68af53ae736476a914b88bfd5456643347509b692c2ca70274e98e9aba88ac6b76a91406fb9aefedc7af04af605f4002689e10ee4201c388ac6c936b76a9140d10f0a9e74060c3e8108858998a6d2dcfb66af388ac6c93518853b268")};
@@ -198,8 +200,10 @@ BOOST_AUTO_TEST_CASE(verified_keys_are_not_witness_bytes)
     BOOST_CHECK_EQUAL(FieldBudgetBytes(spk, txin), 0U);
     const VerifiedKeys signed_e349{signer_e349};
     BOOST_CHECK_EQUAL(FieldBudgetBytes(spk, txin, &signed_e349), 0U);
-    // The recount charges the larger of the guess and what verified, so a key that signed nothing is still counted.
-    BOOST_CHECK_EQUAL(FieldBudgetBytes(spk, txin, &none), 33U);
+    // The recount charges the larger of the guess and what verified, so a revealed key that signed nothing is still
+    // counted: here the signature verified against a key in the script instead.
+    const VerifiedKeys script_key_e349{ParseHex("0210582ed3c89aa3091530d152363e8dd08be3f0ed22d46af0e2c81f49029ca7dc")};
+    BOOST_CHECK_EQUAL(FieldBudgetBytes(spk, txin, &script_key_e349), 33U);
 
     // Keys given to hash checks are preimages, not keys a signature verified against, whatever the set holds: the
     // script hashes none of them for a signature check, so they stay witness bytes.
@@ -210,6 +214,113 @@ BOOST_AUTO_TEST_CASE(verified_keys_are_not_witness_bytes)
     BOOST_CHECK_EQUAL(Analyze(pkh_chain, Kind::P2WSH, chain_items, 5).data_bytes, 3U * 33U - 66U);
     const VerifiedKeys all{Key33(1), Key33(2), Key33(3), Key33(9)};
     BOOST_CHECK_EQUAL(Analyze(pkh_chain, Kind::P2WSH, chain_items, 5, &all).data_bytes, 3U * 33U - 66U);
+}
+
+BOOST_AUTO_TEST_CASE(only_verified_signatures_are_credited)
+{
+    // `IF <k1> CHECKSIG ELSE HASH160 <h> EQUALVERIFY <k2> CHECKSIG ENDIF`, spent on the ELSE path with k2's signature
+    // and a signature-shaped preimage for the hash check. The CHECKSIG in the IF branch gives the script room for two
+    // signatures, so by shape both items are credited. Only k2 verified, so the preimage proves nothing.
+    for (const Kind kind : {Kind::P2WSH, Kind::TAPSCRIPT}) {
+        const bool tap{kind == Kind::TAPSCRIPT};
+        const Item k1{tap ? Key32(1) : Key33(1)}, k2{tap ? Key32(2) : Key33(2)};
+        CScript s;
+        s << OP_IF << k1 << OP_CHECKSIG << OP_ELSE << OP_HASH160 << Hash20(7) << OP_EQUALVERIFY << k2 << OP_CHECKSIG << OP_ENDIF;
+        const VerifiedKeys signed_k2{k2};
+        // 3 fields of 29 bytes (28 in tapscript), at allowance 0 so that each credit shows
+        const size_t avg{tap ? 28U : 29U};
+        for (const size_t n : tap ? std::vector<size_t>{64, 65} : std::vector<size_t>{71, 72}) {
+            Item preimage(n, 0x44);
+            if (!tap) { preimage[0] = 0x30; preimage[1] = n - 3; preimage[2] = 0x02; }
+            const Items items{tap ? Schnorr() : Der(), preimage, Item{}};
+            const Analysis by_shape{Analyze(s, kind, items, 0)};
+            BOOST_CHECK(by_shape.known);
+            BOOST_CHECK_EQUAL(by_shape.proven, 2U);
+            BOOST_CHECK_EQUAL(by_shape.data_bytes, 0U); // 1 unproven field, free with the second signature
+            const Analysis verified{Analyze(s, kind, items, 0, &signed_k2)};
+            // the preimage is witness bytes: within the free 66 it proves a field, past them it is counted
+            const size_t excess{n > MAX_FREE_WITNESS_BYTES ? n - MAX_FREE_WITNESS_BYTES : 0};
+            BOOST_CHECK_EQUAL(verified.proven, excess ? 1U : 2U);
+            BOOST_CHECK_EQUAL(verified.data_bytes, (excess ? 2 : 1) * avg + excess);
+        }
+    }
+
+    // Capacity from a CHECKMULTISIG in the branch not taken: two DER-shaped preimages and one real signature.
+    CScript cms;
+    cms << OP_IF << OP_2 << Key33(1) << Key33(2) << OP_2 << OP_CHECKMULTISIG << OP_ELSE
+        << OP_HASH160 << Hash20(1) << OP_EQUALVERIFY << OP_HASH160 << Hash20(2) << OP_EQUALVERIFY << Key33(3) << OP_CHECKSIG << OP_ENDIF;
+    Item pre(72, 0x55);
+    pre[0] = 0x30; pre[1] = 69; pre[2] = 0x02;
+    const Items cms_items{Der(), pre, pre, Item{}};
+    BOOST_CHECK(Analyze(cms, Kind::P2WSH, cms_items, 5).known);
+    BOOST_CHECK_EQUAL(Analyze(cms, Kind::P2WSH, cms_items, 5).data_bytes, 0U);
+    const VerifiedKeys signed_k3{Key33(3)};
+    BOOST_CHECK_EQUAL(Analyze(cms, Kind::P2WSH, cms_items, 5, &signed_k3).data_bytes, 2U * 72U - MAX_FREE_WITNESS_BYTES);
+
+    // Copies of the key that verified, pushed in the witness for nothing to hash, buy no credit: the DER-shaped
+    // preimage is charged the same with or without them.
+    CScript copies;
+    copies << OP_IF << Key33(1) << OP_CHECKSIG << OP_ELSE << OP_HASH160 << Hash20(7) << OP_EQUALVERIFY << Key33(2) << OP_CHECKSIG << OP_ENDIF;
+    Item der_pre(71, 0x44);
+    der_pre[0] = 0x30; der_pre[1] = 68; der_pre[2] = 0x02;
+    const VerifiedKeys signed_2{Key33(2)};
+    const size_t charged{Analyze(copies, Kind::P2WSH, {Der(), der_pre, Item{}}, 0, &signed_2).data_bytes};
+    BOOST_CHECK_GT(charged, 0U);
+    for (const size_t n : {1, 2}) {
+        Items with_copies{Der(), der_pre};
+        for (size_t i = 0; i < n; ++i) with_copies.push_back(Key33(2));
+        with_copies.emplace_back();
+        BOOST_CHECK_GE(Analyze(copies, Kind::P2WSH, with_copies, 0, &signed_2).data_bytes, charged);
+    }
+
+    // An honest spend keeps its credit: a 2-of-3 whose two keys verified.
+    CScript multisig23;
+    multisig23 << OP_2 << Key33(1) << Key33(2) << Key33(3) << OP_3 << OP_CHECKMULTISIG;
+    const VerifiedKeys two{Key33(1), Key33(2)};
+    const Analysis a23{Analyze(multisig23, Kind::P2WSH, {Item{}, Der(), Der()}, 1, &two)};
+    BOOST_CHECK_EQUAL(a23.proven, 2U);
+    BOOST_CHECK_EQUAL(a23.data_bytes, 0U);
+    // A key pushed twice that verified is credited for each push, as the unproven-pubkey count does: the same bytes
+    // twice carry nothing.
+    CScript dup_key;
+    dup_key << Key32(1) << OP_CHECKSIGVERIFY << Key32(1) << OP_CHECKSIG;
+    const VerifiedKeys one{Key32(1)};
+    BOOST_CHECK_EQUAL(Analyze(dup_key, Kind::TAPSCRIPT, {Schnorr(), Schnorr()}, 0, &one).proven, 2U);
+    BOOST_CHECK_EQUAL(Analyze(dup_key, Kind::TAPSCRIPT, {Schnorr(), Schnorr()}, 0, &one).data_bytes, 0U);
+}
+
+BOOST_AUTO_TEST_CASE(inputs_without_verified_keys_keep_static_crediting)
+{
+    // The keys a signature verified against are recorded and recounted only for scripts taken from the witness (#470's
+    // gates: a transaction with a witness, and an input whose counted script comes from it). A legacy P2SH input is not
+    // recounted, so the budget keeps crediting it from the scriptSig as before, whatever sets the recount is handed.
+    CScript redeem;
+    redeem << OP_1;
+    for (int i = 0; i < 7; ++i) redeem << Key33(i + 1);
+    redeem << OP_7 << OP_CHECKMULTISIG;
+    CMutableTransaction mtx;
+    mtx.vin.emplace_back(COutPoint{Txid::FromUint256(uint256::ONE), 0});
+    mtx.vin[0].scriptSig = CScript() << OP_0 << Der() << Item(redeem.begin(), redeem.end());
+    mtx.vout.emplace_back(COIN, CScript() << OP_TRUE);
+    const CTransaction tx{mtx};
+    const CScript spk{GetScriptForDestination(ScriptHash(redeem))};
+    CCoinsView dummy;
+    CCoinsViewCache view{&dummy};
+    view.AddCoin(tx.vin[0].prevout, Coin{CTxOut{COIN, spk}, 1, false}, false);
+
+    // 7 keys, one signature credited by shape: one key past the allowance of 5
+    BOOST_CHECK_EQUAL(FieldBudgetBytes(spk, tx.vin[0]), 33U);
+    BOOST_CHECK_EQUAL(DatacarrierBytes(tx, view).first, 33U);
+    // An empty set would take that credit away from a recounted input (66 bytes); this input is not recounted.
+    const std::vector<VerifiedKeys> none(1);
+    BOOST_CHECK_EQUAL(DatacarrierBytes(tx, view, &none).first, 33U);
+    const std::vector<VerifiedKeys> all{VerifiedKeys{Key33(1), Key33(2), Key33(3), Key33(4), Key33(5), Key33(6), Key33(7)}};
+    BOOST_CHECK_EQUAL(DatacarrierBytes(tx, view, &all).first, 33U);
+    // Nor is a key in a P2SH scriptSig ever taken for a verified witness key, even before the scripts run.
+    CScript pkh;
+    pkh << OP_DUP << OP_HASH160 << Hash20(1) << OP_EQUALVERIFY << OP_CHECKSIG;
+    BOOST_CHECK_EQUAL(Analyze(pkh, Kind::P2SH, {Der(), Key33(1), Key33(2), Key33(3)}, 5).data_bytes, 3U * 33U - 66U);
+    BOOST_CHECK_EQUAL(Analyze(pkh, Kind::P2WSH, {Der(), Key33(1), Key33(2), Key33(3)}, 5).data_bytes, 0U);
 }
 
 BOOST_AUTO_TEST_CASE(fee_weight_charges_the_stricter_count)
