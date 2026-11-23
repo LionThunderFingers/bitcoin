@@ -737,7 +737,7 @@ std::pair<size_t, size_t> DatacarrierBytes(const CTransaction& tx, const CCoinsV
         }
         // The script-level count and the field budget both price what no signature proves: charge an input the
         // stricter of the two, never the sum.
-        ret.first += std::max(dcb.first, scriptshape::FieldBudgetBytes(utxo.scriptPubKey, txin));
+        ret.first += std::max(dcb.first, scriptshape::FieldBudgetBytes(utxo.scriptPubKey, txin, input_keys));
         ret.second += dcb.second;
     }
     if (::g_reject_bpub) ret.second += BPUBBytes(tx);
