@@ -355,7 +355,7 @@ void SatisfactionToWitness(miniscript::MiniscriptContext ctx, CScriptWitness& wi
 struct HonestCharge {
     std::string ms;
     size_t unproven;
-    size_t counted;
+    uint64_t counted;
     bool untraceable;
 };
 std::vector<HonestCharge> g_honest_charged;
@@ -828,7 +828,6 @@ struct SelfContainedConverter {
     std::optional<Key> FromPKBytes(I first, I last) const { return std::nullopt; }
     template <typename I>
     std::optional<Key> FromPKHBytes(I first, I last) const { return std::nullopt; }
-    std::optional<std::string> ToString(const Key& key) const { return HexStr(ToPKBytes(key)); }
     miniscript::MiniscriptContext MsContext() const { return m_script_ctx; }
 };
 } // namespace

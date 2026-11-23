@@ -9,6 +9,7 @@
 #include <script/interpreter.h>
 #include <script/script.h>
 
+#include <bit>
 #include <cstddef>
 #include <cstdint>
 #include <string>
@@ -151,7 +152,7 @@ private:
             for (size_t w = 0; w < m_words.size(); ++w) {
                 uint64_t bits{m_words[w]};
                 while (bits) {
-                    const int b{__builtin_ctzll(bits)};
+                    const int b{std::countr_zero(bits)};
                     f(w * 64 + static_cast<size_t>(b));
                     bits &= bits - 1;
                 }

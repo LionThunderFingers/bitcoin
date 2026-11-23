@@ -101,7 +101,7 @@ bool ExecutedDataTracer::BitSet::None() const
 size_t ExecutedDataTracer::BitSet::Count() const
 {
     size_t n{0};
-    for (uint64_t w : m_words) n += static_cast<size_t>(__builtin_popcountll(w));
+    for (uint64_t w : m_words) n += static_cast<size_t>(std::popcount(w));
     return n;
 }
 
