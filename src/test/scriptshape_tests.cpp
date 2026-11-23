@@ -3,7 +3,10 @@
 // file COPYING or http://www.opensource.org/licenses/mit-license.php.
 
 #include <addresstype.h>
+#include <coins.h>
+#include <policy/policy.h>
 #include <policy/scriptshape.h>
+#include <policy/settings.h>
 #include <primitives/transaction.h>
 #include <script/script.h>
 #include <script/solver.h>
@@ -159,6 +162,33 @@ BOOST_AUTO_TEST_CASE(input_hook)
     CTxIn keyspend;
     keyspend.scriptWitness.stack = {Der(), Key33(1)};
     BOOST_CHECK(!RevealedScript(GetScriptForDestination(WitnessV0KeyHash(CKeyID{})), keyspend).has_value());
+}
+
+BOOST_AUTO_TEST_CASE(fee_weight_charges_the_stricter_count)
+{
+    // A 1-of-12 at allowance 10: #422's unproven-key count and the field budget each charge 33 bytes, for the same
+    // spare key. Relay counts the larger, and -datacarriercost prices the same, so the key is priced once.
+    const unsigned int prev_allowance{g_unproven_field_allowance};
+    g_unproven_field_allowance = 10;
+    CScript one_of_12;
+    one_of_12 << OP_1;
+    for (int i = 0; i < 12; ++i) one_of_12 << Key33(i + 1);
+    one_of_12 << OP_12 << OP_CHECKMULTISIG;
+    const CScript spk{GetScriptForDestination(WitnessV0ScriptHash(one_of_12))};
+    CMutableTransaction mtx;
+    mtx.vin.emplace_back(COutPoint{Txid::FromUint256(uint256::ONE), 0});
+    mtx.vin[0].scriptWitness.stack = {Item{}, Der(), Item(one_of_12.begin(), one_of_12.end())};
+    mtx.vout.emplace_back(COIN, CScript() << OP_TRUE);
+    const CTransaction tx{mtx};
+    CCoinsView dummy;
+    CCoinsViewCache view{&dummy};
+    view.AddCoin(tx.vin[0].prevout, Coin{CTxOut{COIN, spk}, 1, false}, false);
+
+    BOOST_CHECK_EQUAL(FieldBudgetBytes(spk, tx.vin[0]), 33U);
+    BOOST_CHECK_EQUAL(DatacarrierBytes(tx, view).first, 33U);
+    // 33 bytes at 4 WU each, less the 1 WU a witness byte already weighs: 99 WU, not 198
+    BOOST_CHECK_EQUAL(CalculateExtraTxWeight(tx, view, 4), 33 * 3);
+    g_unproven_field_allowance = prev_allowance;
 }
 
 BOOST_AUTO_TEST_CASE(spam_shapes_unknown)
