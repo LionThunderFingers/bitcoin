@@ -4,8 +4,8 @@ The scripts a transaction reveals when it spends P2SH, P2WSH and tapscript outpu
 into *known shapes* and unknown ones. The public keys and hashes in a known shape that no witness
 item proves are counted as data carrier bytes past a small allowance; an unknown shape gets no
 allowance and pays for every byte nothing proves. Both rules live in `src/policy/scriptshape.cpp`.
-`-rejectunknownscripts` (default off) refuses unknown shapes instead of charging them.
-`-corepolicy` turns the charge for unknown shapes off (`-chargeunknownscripts=0`, a debug option).
+`-rejectunknowninputscripts` (default off) refuses unknown shapes instead of charging them.
+`-corepolicy` turns the charge for unknown shapes off (`-chargeunknowninputscripts=0`, a debug option).
 
 ## Why
 
@@ -50,11 +50,11 @@ A revealed script is known when it is one of:
   the spender supplies.
 
 Anything else is an unknown shape. It relays, charged as described under *Unknown shapes* below,
-and is logged under the `mempool` debug category. With `-rejectunknownscripts` the transaction is
+and is logged under the `mempool` debug category. With `-rejectunknowninputscripts` the transaction is
 refused instead, with `bad-witness-script-unknown` (P2WSH, tapscript) or
 `bad-txns-input-script-unknown` (P2SH), and the charge does not apply.
 
-With `-rejectunknownscripts`, witness items a known script consumes must be a signature, a key, a
+With `-rejectunknowninputscripts`, witness items a known script consumes must be a signature, a key, a
 preimage (up to 65 bytes, since a hash check without a size guard takes any), a small number or
 empty; any other item refuses the transaction with `...witness-item-type`. Which items count as signatures is the
 script kind's call: a DER signature with its sighash byte under P2SH and P2WSH, a 64- or 65-byte

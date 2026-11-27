@@ -770,8 +770,8 @@ void SetupServerArgs(ArgsManager& argsman, bool can_listen_ipc)
     argsman.AddArg("-minrelaytxfee=<amt>", strprintf("Fees (in %s/kvB) smaller than this are considered zero fee for relaying, mining and transaction creation (default: %s)",
         CURRENCY_UNIT, FormatMoney(DEFAULT_MIN_RELAY_TX_FEE)), ArgsManager::ALLOW_ANY, OptionsCategory::NODE_RELAY);
     argsman.AddArg("-rejectparasites", strprintf("Refuse to relay or mine parasitic overlay protocols (default: %u)", DEFAULT_REJECT_PARASITES), ArgsManager::ALLOW_ANY, OptionsCategory::NODE_RELAY);
-    argsman.AddArg("-rejectunknownscripts", strprintf("Refuse to relay or mine transactions whose input scripts are not a known shape: sane miniscript, a known contract template (Lightning, swaps, Ark, Liquid), or one of those behind a timelock or hash check. Without it, the keys and hashes of an unknown script that no witness item proves count as datacarrier bytes, with no allowance (default: %u)", DEFAULT_REJECT_UNKNOWN_SCRIPTS), ArgsManager::ALLOW_ANY, OptionsCategory::NODE_RELAY);
-    argsman.AddArg("-chargeunknownscripts", "Count the unproven keys and hashes of an unknown input script shape as datacarrier bytes when -rejectunknownscripts is off (default: 1)", ArgsManager::ALLOW_ANY | ArgsManager::DEBUG_ONLY, OptionsCategory::NODE_RELAY);
+    argsman.AddArg("-rejectunknowninputscripts", strprintf("Refuse to relay or mine transactions whose input scripts are not a known shape: sane miniscript, a known contract template (Lightning, swaps, Ark, Liquid), or one of those behind a timelock or hash check. Without it, the keys and hashes of an unknown script that no witness item proves count as datacarrier bytes, with no allowance (default: %u)", DEFAULT_REJECT_UNKNOWN_SCRIPTS), ArgsManager::ALLOW_ANY, OptionsCategory::NODE_RELAY);
+    argsman.AddArg("-chargeunknowninputscripts", "Count the unproven keys and hashes of an unknown input script shape as datacarrier bytes when -rejectunknowninputscripts is off (default: 1)", ArgsManager::ALLOW_ANY | ArgsManager::DEBUG_ONLY, OptionsCategory::NODE_RELAY);
     argsman.AddArg("-unprovenfieldallowance", strprintf("Keys and hashes per input script that no witness item proves before the rest counts as datacarrier bytes (default: %u)", scriptshape::DEFAULT_UNPROVEN_FIELD_ALLOWANCE), ArgsManager::ALLOW_ANY | ArgsManager::DEBUG_ONLY, OptionsCategory::NODE_RELAY);
     argsman.AddArg("-rejecttokens",
                    strprintf("Refuse to relay or mine transactions involving non-bitcoin tokens (default: %u)",
@@ -881,8 +881,8 @@ void InitParameterInteraction(ArgsManager& args)
         args.SoftSetArg("-permitbaremultisig", "1");
         args.SoftSetArg("-rejectparasites", "0");
         args.SoftSetArg("-rejecttokens", "0");
-        args.SoftSetArg("-rejectunknownscripts", "0");
-        args.SoftSetArg("-chargeunknownscripts", "0");
+        args.SoftSetArg("-rejectunknowninputscripts", "0");
+        args.SoftSetArg("-chargeunknowninputscripts", "0");
         args.SoftSetArg("-subdustfeepenalty", "0");
         args.SoftSetArg("-datacarriercost", "0.25");
         args.SoftSetArg("-datacarrierfullcount", "0");
@@ -1232,8 +1232,8 @@ bool AppInitParameterInteraction(const ArgsManager& args)
     if (auto err = args.AssignIntArgToVar("maxscriptsize", g_script_size_policy_limit); !err) {
         return InitError(util::ErrorString(err));
     }
-    g_reject_unknown_scripts = args.GetBoolArg("-rejectunknownscripts", DEFAULT_REJECT_UNKNOWN_SCRIPTS);
-    g_charge_unknown_scripts = args.GetBoolArg("-chargeunknownscripts", g_charge_unknown_scripts);
+    g_reject_unknown_scripts = args.GetBoolArg("-rejectunknowninputscripts", DEFAULT_REJECT_UNKNOWN_SCRIPTS);
+    g_charge_unknown_scripts = args.GetBoolArg("-chargeunknowninputscripts", g_charge_unknown_scripts);
     g_unproven_field_allowance = args.GetIntArg("-unprovenfieldallowance", g_unproven_field_allowance);
 
     g_reject_dead_branches = args.GetBoolArg("-rejectdeadbranches", g_reject_dead_branches);
