@@ -51,6 +51,7 @@ FUND = 100_000
 FEE = 20_000
 UNKNOWN = "bad-witness-script-unknown"
 EXCEEDED = "txn-datacarrier-exceeded"
+LOWFEE = "min relay fee not met"
 
 
 def fake_key(i):
@@ -82,11 +83,11 @@ class ScriptWhitelistTest(BitcoinTestFramework):
         self.generate(self.wallet, mature)
         return outs
 
-    def spend(self, outs, spk_out, sequence=0):
+    def spend(self, outs, spk_out, sequence=0, fee=FEE):
         tx = CTransaction()
         tx.version = 2
         tx.vin = [CTxIn(COutPoint(int(o["txid"], 16), o["sent_vout"]), nSequence=sequence) for o in outs]
-        tx.vout = [CTxOut((FUND - FEE) * len(outs), spk_out)]
+        tx.vout = [CTxOut(FUND * len(outs) - fee * len(outs), spk_out)]
         tx.wit.vtxinwit = [CTxInWitness() for _ in outs]
         return tx
 
@@ -102,11 +103,11 @@ class ScriptWhitelistTest(BitcoinTestFramework):
                 assert_equal(res["reject-reason"], exp)
         self.log.info(f"{label}: {['accept' if e is None else e for e in expect]}")
 
-    def p2wsh_tx(self, script, witness_items, n=1, sequence=0, mature=1):
+    def p2wsh_tx(self, script, witness_items, n=1, sequence=0, mature=1, fee=FEE):
         """Spend n P2WSH outputs of `script`; witness_items(sighash) returns the items below the script."""
         spk = script_to_p2wsh_script(script)
         outs = self.fund(spk, n, mature)
-        tx = self.spend(outs, spk, sequence)
+        tx = self.spend(outs, spk, sequence, fee)
         for i in range(n):
             sighash = SegwitV0SignatureHash(script, tx, i, SIGHASH_ALL, FUND)
             tx.wit.vtxinwit[i].scriptWitness.stack = witness_items(sighash) + [bytes(script)]
@@ -198,6 +199,15 @@ class ScriptWhitelistTest(BitcoinTestFramework):
         # ten fake keys behind a dropped item: #422 lets ten unproven keys through, an unknown shape gets no allowance
         ten_fakes = CScript([OP_DROP, OP_1] + [fake_key(i) for i in range(10)] + [pk1, 11, OP_CHECKMULTISIG])
         self.check("unknown 1-of-11 carrier", self.p2wsh_tx(ten_fakes, lambda h: [b"", ecdsa(k1, h), b"\x01"]), [UNKNOWN, EXCEEDED, UNKNOWN])
+
+        self.log.info("A fee under the min relay fee is refused before the input scripts are analyzed")
+        free = self.p2wsh_tx(ten_fakes, lambda h: [b"", ecdsa(k1, h), b"\x01"], fee=0)
+        self.check("unknown 1-of-11 carrier, no fee", free, [LOWFEE, LOWFEE, LOWFEE])
+        # a fee delta lifts the early check as it does the later one, and the scripts are then analyzed
+        free.rehash()
+        for node in self.nodes:
+            node.prioritisetransaction(free.hash, 0, FEE)
+        self.check("unknown 1-of-11 carrier, no fee, prioritised", free, [UNKNOWN, EXCEEDED, UNKNOWN])
 
         self.log.info("A dead branch holding data: refused as unknown; node 1 relays it and logs the shape")
         dead = CScript([OP_1, OP_NOTIF, b"\xaa" * 80, OP_ENDIF, OP_1])
