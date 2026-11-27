@@ -20,8 +20,10 @@ class CTxIn;
  *
  * A revealed script is a known shape when it is sane miniscript, sane miniscript behind
  * timelock or hash checks, or one of the contract templates in use on the network
- * (Lightning, swaps, Ark, Liquid, a few custodians). Everything else is an unknown shape
- * and is not relayed or mined when -rejectunknownscripts is set.
+ * (Lightning, swaps, Ark, Liquid, a few custodians). Everything else is an unknown shape. It is
+ * not relayed or mined when -rejectunknownscripts is set; otherwise it gets no allowance: every
+ * key and hash that no signature proves, every script byte past a little room for opcodes and
+ * numbers, and every witness byte past the free ones count as datacarrier bytes.
  *
  * Known shapes still carry fields: public keys and hashes. Fields beyond what the witness's
  * signatures prove are free slots, and past an allowance per input (plus one per signature
@@ -35,6 +37,11 @@ enum class Kind { P2SH, P2WSH, TAPSCRIPT };
 
 //! Unproven fields an input may carry before the rest counts as datacarrier bytes.
 static constexpr unsigned int DEFAULT_UNPROVEN_FIELD_ALLOWANCE{5};
+//! Unproven fields an unknown shape may carry: none, past the one free field per signature beyond the first.
+static constexpr unsigned int UNKNOWN_FIELD_ALLOWANCE{0};
+//! Script bytes other than keys and hashes an unknown shape may carry before the rest counts as data: room for the
+//! opcodes, small numbers and timelocks of an HTLC.
+static constexpr size_t UNKNOWN_FREE_SCRIPT_BYTES{32};
 //! Largest trailing data push a template may carry (the tagged two-key leaf).
 static constexpr size_t MAX_TEMPLATE_DATA_PUSH{80};
 //! Witness bytes other than signatures an input may carry before they count as data: two keys or two preimages.
@@ -66,7 +73,8 @@ struct Revealed {
 std::optional<Revealed> RevealedScript(const CScript& prev_spk, const CTxIn& txin);
 
 /**
- * Datacarrier bytes the field budget charges for one input; 0 for key spends and unknown shapes. With the keys a
+ * Datacarrier bytes the field budget charges for one input; 0 for key spends. An unknown shape is charged with no allowance,
+ * or nothing with -rejectunknownscripts, which refuses it instead. With the keys a
  * signature verified against in this input, the larger of the guessed and the verified charge.
  */
 size_t FieldBudgetBytes(const CScript& prev_spk, const CTxIn& txin, const VerifiedKeys* verified_keys = nullptr);

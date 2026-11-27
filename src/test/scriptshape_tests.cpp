@@ -394,6 +394,85 @@ BOOST_AUTO_TEST_CASE(spam_shapes_unknown)
     BOOST_CHECK(!a.items_typed);
 }
 
+BOOST_AUTO_TEST_CASE(unknown_shapes_are_charged)
+{
+    // BIP 199 HTLC with HASH160, not on the list. Its claim proves the key hash with the key that signs; the
+    // preimage proves nothing, since nothing in an unknown shape says which field it matches: one 20-byte field
+    // is charged, and its 17 bytes of opcodes and the timelock fit the free script bytes.
+    const Item key{Key33(1)}, secret(32, 0x24);
+    CScript htlc;
+    htlc << OP_IF << OP_HASH160 << Hash20(1) << OP_EQUALVERIFY << OP_DUP << OP_HASH160 << Hash20(2) << OP_ELSE << 10
+         << OP_CHECKSEQUENCEVERIFY << OP_DROP << OP_DUP << OP_HASH160 << Hash20(3) << OP_ENDIF << OP_EQUALVERIFY << OP_CHECKSIG;
+    const VerifiedKeys signer{key};
+    Analysis a{Analyze(htlc, Kind::P2WSH, {Der(), key, secret, Item{1}}, 5, &signer)};
+    BOOST_CHECK(!a.known);
+    BOOST_CHECK_EQUAL(a.data_bytes, 20U);
+
+    // A spender-chosen dead branch of pushes, which no constant-following count can see: its script bytes are data.
+    CScript dead_else;
+    dead_else << OP_IF << Key33(1) << OP_CHECKSIG << OP_ELSE << Item(75, 0x61) << Item(75, 0x62) << Item(75, 0x63) << OP_ENDIF;
+    a = Analyze(dead_else, Kind::P2WSH, {Der(), Item{1}}, 5);
+    BOOST_CHECK(!a.known);
+    BOOST_CHECK_EQUAL(a.data_bytes, dead_else.size() - 33 - UNKNOWN_FREE_SCRIPT_BYTES);
+
+    // Opcodes in a branch that never runs carry data as well as pushes do.
+    CScript dead_ops;
+    dead_ops << OP_0 << OP_IF;
+    for (int i{0}; i < 100; ++i) dead_ops << OP_ADD;
+    dead_ops << OP_ENDIF << Key33(1) << OP_CHECKSIG;
+    a = Analyze(dead_ops, Kind::P2WSH, {Der()}, 5);
+    BOOST_CHECK(!a.known);
+    BOOST_CHECK_EQUAL(a.data_bytes, dead_ops.size() - 33 - UNKNOWN_FREE_SCRIPT_BYTES);
+
+    // Small dropped items count: 50 four-byte items, 200 bytes, 134 past the free 66.
+    CScript drops;
+    for (int i{0}; i < 25; ++i) drops << OP_2DROP;
+    drops << Key33(1) << OP_CHECKSIG;
+    Items small(50, Item(4, 0x5a));
+    small.push_back(Der());
+    a = Analyze(drops, Kind::P2WSH, small, 5);
+    BOOST_CHECK(!a.known);
+    BOOST_CHECK_EQUAL(a.data_bytes, 200U - MAX_FREE_WITNESS_BYTES);
+
+    // Junk items do not prove junk fields: two key-sized pushes the script drops, fed two 33-byte items, pay for
+    // both fields, though the items themselves fit the free witness bytes.
+    CScript junk_fields;
+    junk_fields << OP_2DROP << Key33(7) << Key33(8) << OP_2DROP << OP_1;
+    a = Analyze(junk_fields, Kind::P2WSH, {Item(33, 0x01), Item(33, 0x02)}, 5);
+    BOOST_CHECK(!a.known);
+    BOOST_CHECK_EQUAL(a.data_bytes, 66U);
+
+    // In an unknown shape, one key that signed, named again in a branch that never runs, proves one signature: the
+    // other signature-shaped items are witness bytes, and the hash fields their credit would have freed are charged.
+    const Item k0{Key33(9)};
+    CScript repeated;
+    repeated << OP_IF;
+    for (int i{0}; i < 8; ++i) repeated << k0 << OP_CHECKSIG;
+    for (int i{0}; i < 7; ++i) repeated << Hash32(i + 1);
+    repeated << OP_ELSE << OP_DROP;
+    for (int i{0}; i < 4; ++i) repeated << OP_2DROP;
+    repeated << k0 << OP_CHECKSIG << OP_ENDIF;
+    Item junk73(73, 0x77);
+    junk73[0] = 0x30; junk73[1] = 70; junk73[2] = 0x02;
+    Items junk_sigs{Der()};
+    for (int i{0}; i < 8; ++i) junk_sigs.push_back(junk73);
+    junk_sigs.emplace_back(66, 0x66);
+    junk_sigs.emplace_back();
+    const VerifiedKeys only_k0{k0};
+    a = Analyze(repeated, Kind::P2WSH, junk_sigs, 5, &only_k0);
+    BOOST_CHECK(!a.known);
+    // 8 * 73 + 66 = 650 witness bytes, 584 past the free 66; 15 of the 16 fields unproven at 33 bytes on average, 495;
+    // and 1 script byte past the free 32. Counting each push of k0 would have proven 9 signatures and charged 1.
+    BOOST_CHECK_EQUAL(a.data_bytes, 584U + 495U + 1U);
+
+    // A known shape keeps its allowance and its item proofs: or_d(pk, and_v(v:pkh, older)) recovery spend.
+    CScript liana;
+    liana << Key33(1) << OP_CHECKSIG << OP_IFDUP << OP_NOTIF << OP_DUP << OP_HASH160 << Hash20(2) << OP_EQUALVERIFY << OP_CHECKSIGVERIFY << 144 << OP_CHECKSEQUENCEVERIFY << OP_ENDIF;
+    a = Analyze(liana, Kind::P2WSH, {Der(), Key33(2), Item{}}, 5);
+    BOOST_CHECK(a.known);
+    BOOST_CHECK_EQUAL(a.data_bytes, 0U);
+}
+
 BOOST_AUTO_TEST_CASE(ark_and_generic_rules)
 {
     // Bark (connorslab/bark-xbt lib.rs): delayed_sign, timelock_sign, delay_timelock_sign, hash_and_sign(_v0), hash_delay_sign(_v0)

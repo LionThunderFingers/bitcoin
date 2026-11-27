@@ -99,7 +99,7 @@ FORK_HEIGHT = 100
 # Knots policy defaults (the framework adds -corepolicy), on a chain past the fork with RDTS in force. The
 # decoys are synthetic scripts (signature checks in code that never runs), not known script shapes, and
 # this test is about the verified-key recount: leave the shape check out of it.
-NODE_ARGS = ["-corepolicy=0", "-rejectunknownscripts=0", f"-testactivationheight=blake2b@{FORK_HEIGHT}", "-rdtsexpiry=2000000000"]
+NODE_ARGS = ["-corepolicy=0", "-rejectunknownscripts=0", "-chargeunknownscripts=0", f"-testactivationheight=blake2b@{FORK_HEIGHT}", "-rdtsexpiry=2000000000"]
 WARMUP_BLOCKS = 310
 
 

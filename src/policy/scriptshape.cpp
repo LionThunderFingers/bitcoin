@@ -14,6 +14,7 @@
 #include <util/strencodings.h>
 
 #include <algorithm>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -587,7 +588,18 @@ Analysis Analyze(const CScript& script, Kind kind, const std::vector<std::vector
     // proves nothing.
     if (verified_keys) {
         size_t verified{0};
-        for (const Op& o : ops) verified += IsKeyPush(o, kind) && verified_keys->count(o.data);
+        std::set<std::vector<unsigned char>> script_keys;
+        for (const Op& o : ops) {
+            if (IsKeyPush(o, kind) && verified_keys->count(o.data)) {
+                ++verified;
+                script_keys.insert(o.data);
+            }
+        }
+        // In an unknown shape a key that verified proves one signature however often the script names it: it can drop
+        // whatever its witness holds, so copies of the key in a branch that never runs would each buy credit for one
+        // more signature-shaped item the script throws away. A known shape consumes every item it is given, and under
+        // NULLFAIL a signature-shaped item it checks must verify, so each push that verified stays a signature there.
+        if (!a.known) verified = script_keys.size();
         // A key in the witness counts only as far as the script hashes keys for a signature check: a further copy of
         // a key that verified would otherwise buy credit for one more signature-shaped item.
         size_t witness_keys{0};
@@ -596,7 +608,7 @@ Analysis Analyze(const CScript& script, Kind kind, const std::vector<std::vector
         credit = std::min(credit, verified);
     }
     const size_t key_credit{std::min(credit, KeyHashChecks(ops))};
-    size_t witness_bytes{0}, signatures{0}, signing_keys{0};
+    size_t witness_bytes{0}, signatures{0}, signing_keys{0}, item_proofs{0}, small_item_bytes{0};
     for (const auto& item : items) {
         if (!TypedItem(item)) a.items_typed = false;
         if (signatures < credit && IsSignature(item, kind)) {
@@ -607,7 +619,12 @@ Analysis Analyze(const CScript& script, Kind kind, const std::vector<std::vector
             ++a.proven;
         } else if (item.size() > 4) {
             witness_bytes += item.size();
-            if (witness_bytes <= MAX_FREE_WITNESS_BYTES) ++a.proven;
+            if (witness_bytes <= MAX_FREE_WITNESS_BYTES) {
+                ++a.proven;
+                ++item_proofs;
+            }
+        } else {
+            small_item_bytes += item.size();
         }
     }
 
@@ -631,9 +648,19 @@ Analysis Analyze(const CScript& script, Kind kind, const std::vector<std::vector
             if (item.size() > 32) a.known = false;
         }
     }
+    if (!a.known) {
+        // An unknown shape proves a field only with a signature or a key one verified against: nothing checks that
+        // another item matches a field, so a junk item would buy a junk field. Its witness bytes include the small
+        // items a known shape uses as selectors and numbers, and its script bytes other than fields are data past
+        // UNKNOWN_FREE_SCRIPT_BYTES, since nothing says which of its opcodes and pushes are spending conditions.
+        a.proven -= item_proofs;
+        witness_bytes += small_item_bytes;
+        const size_t other_script_bytes{script.size() - field_bytes};
+        if (other_script_bytes > UNKNOWN_FREE_SCRIPT_BYTES) a.data_bytes += other_script_bytes - UNKNOWN_FREE_SCRIPT_BYTES;
+    }
     if (!m.exempt && a.fields > a.proven) {
         const size_t unproven{a.fields - a.proven};
-        const size_t free{allowance + (signatures > 0 ? signatures - 1 : 0)};
+        const size_t free{(a.known ? allowance : UNKNOWN_FIELD_ALLOWANCE) + (signatures > 0 ? signatures - 1 : 0)};
         if (unproven > free) {
             const size_t avg{(field_bytes + a.fields - 1) / a.fields};
             a.data_bytes += (unproven - free) * avg;
@@ -691,7 +718,9 @@ size_t FieldBudgetBytes(const CScript& prev_spk, const CTxIn& txin, const Verifi
     const auto revealed{RevealedScript(prev_spk, txin)};
     if (!revealed) return 0;
     const Analysis a{Analyze(revealed->script, revealed->kind, revealed->items, g_unproven_field_allowance)};
-    if (!a.known) return 0;
+    // With -rejectunknownscripts an unknown shape is refused outright, and a refusal the sender has the node ignore
+    // waives the charge with it. -chargeunknownscripts=0 (debug only) relays it uncharged, as the field budget alone.
+    if (!a.known && (g_reject_unknown_scripts || !g_charge_unknown_scripts)) return 0;
     if (!verified_keys) return a.data_bytes;
     // What verified replaces the guess. As with the unproven-pubkey count, the larger stands, so the recount only adds.
     return std::max(a.data_bytes, Analyze(revealed->script, revealed->kind, revealed->items, g_unproven_field_allowance, verified_keys).data_bytes);
