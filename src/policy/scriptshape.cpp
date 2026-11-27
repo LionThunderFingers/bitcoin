@@ -757,8 +757,8 @@ size_t FieldBudgetBytes(const CScript& prev_spk, const CTxIn& txin, const Verifi
     const auto revealed{RevealedScript(prev_spk, txin)};
     if (!revealed) return 0;
     const Analysis a{Analyze(revealed->script, revealed->kind, revealed->items, g_unproven_field_allowance)};
-    // With -rejectunknownscripts an unknown shape is refused outright, and a refusal the sender has the node ignore
-    // waives the charge with it. -chargeunknownscripts=0 (debug only) relays it uncharged, as the field budget alone.
+    // With -rejectunknowninputscripts an unknown shape is refused outright, and a refusal the sender has the node ignore
+    // waives the charge with it. -chargeunknowninputscripts=0 (debug only) relays it uncharged, as the field budget alone.
     if (!a.known && (g_reject_unknown_scripts || !g_charge_unknown_scripts)) return 0;
     if (!verified_keys) return a.data_bytes;
     // What verified replaces the guess. As with the unproven-pubkey count, the larger stands, so the recount only adds.

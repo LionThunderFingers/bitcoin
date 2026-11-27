@@ -2,13 +2,13 @@
 
 The scripts a transaction reveals when it spends P2SH, P2WSH and tapscript outputs are sorted
 into *known shapes* and unknown ones. Unknown shapes are refused by default
-(`-rejectunknownscripts`, on; `-corepolicy` turns it off). The public keys and hashes in a known
+(`-rejectunknowninputscripts`, on; `-corepolicy` turns it off). The public keys and hashes in a known
 shape that no witness item proves are counted as data carrier bytes past a small allowance. Both
 rules live in `src/policy/scriptshape.cpp`.
 
-With `-rejectunknownscripts=0` an unknown shape is relayed instead, and charged: it gets no
+With `-rejectunknowninputscripts=0` an unknown shape is relayed instead, and charged: it gets no
 allowance and pays for every byte nothing proves (see *Unknown shapes* below).
-`-chargeunknownscripts=0` (a debug option, which `-corepolicy` sets) relays it uncharged.
+`-chargeunknowninputscripts=0` (a debug option, which `-corepolicy` sets) relays it uncharged.
 
 ## Why
 
@@ -56,7 +56,7 @@ A revealed script is known when it is one of:
 
 Anything else is an unknown shape and the transaction is refused with
 `bad-witness-script-unknown` (P2WSH, tapscript) or `bad-txns-input-script-unknown` (P2SH). With
-`-rejectunknownscripts=0` it relays instead, charged as described under *Unknown shapes* below,
+`-rejectunknowninputscripts=0` it relays instead, charged as described under *Unknown shapes* below,
 and is logged under the `mempool` debug category.
 
 By default, witness items a known script consumes must be a signature, a key, a
@@ -90,7 +90,7 @@ a copy of a script could inherit.
 
 ## Unknown shapes
 
-With `-rejectunknownscripts=0`, nothing says which parts of an unknown script are spending
+With `-rejectunknowninputscripts=0`, nothing says which parts of an unknown script are spending
 conditions, so it is charged for all of them. Its keys and hashes are fields with no allowance,
 and only a signature or a key one verified against proves one: a preimage or any other item could
 be junk matched to a junk field. Once the scripts have run, a key that verified proves one

@@ -2,7 +2,7 @@
 # Copyright (c) 2026 The Bitcoin Knots developers
 # Distributed under the MIT software license, see the accompanying
 # file COPYING or http://www.opensource.org/licenses/mit-license.php.
-"""Test the known-shape policy for revealed input scripts (-rejectunknownscripts) and the unproven field budget.
+"""Test the known-shape policy for revealed input scripts (-rejectunknowninputscripts) and the unproven field budget.
 
 Node 0 runs the Knots defaults, node 1 has the shape check off (and logs what it would have refused), node 2 has the
 field allowance raised past #422's 10. There the bpub reveal passes the budget, but #422's unproven-key count still
@@ -72,9 +72,9 @@ class ScriptWhitelistTest(BitcoinTestFramework):
         # shapes and the datacarrier count off; set the Knots policy explicitly, like the other Knots policy tests do.
         knots = ["-datacarrierfullcount=1", "-acceptnonstddatacarrier=0", "-datacarriersize=83", "-datacarriercost=1"]
         self.extra_args = [
-            knots + ["-rejectunknownscripts=1"],
-            knots + ["-rejectunknownscripts=0", "-chargeunknownscripts=1", "-debug=mempool"],
-            knots + ["-rejectunknownscripts=1", "-unprovenfieldallowance=14"],
+            knots + ["-rejectunknowninputscripts=1"],
+            knots + ["-rejectunknowninputscripts=0", "-chargeunknowninputscripts=1", "-debug=mempool"],
+            knots + ["-rejectunknowninputscripts=1", "-unprovenfieldallowance=14"],
         ]
 
     def fund(self, spk, n=1, mature=1):

@@ -31,7 +31,7 @@ class DeadBranchTest(BitcoinTestFramework):
         self.num_nodes = 5
         # These spends are synthetic scripts (data in a branch, then OP_1, no signature), not known script
         # shapes, and this test is about the dead-branch count: leave the shape check out of it.
-        knots = ["-corepolicy=0", "-rejectunknownscripts=0"]
+        knots = ["-corepolicy=0", "-rejectunknowninputscripts=0"]
         self.extra_args = [
             [],  # the framework passes -corepolicy, which accepts non-standard carriers
             knots,  # the Knots default

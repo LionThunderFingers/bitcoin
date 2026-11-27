@@ -21,7 +21,7 @@ class CTxIn;
  * A revealed script is a known shape when it is sane miniscript, sane miniscript behind
  * timelock or hash checks, or one of the contract templates in use on the network
  * (Lightning, swaps, Ark, Liquid, a few custodians). Everything else is an unknown shape. It is
- * not relayed or mined by default (-rejectunknownscripts); with that off it gets no allowance:
+ * not relayed or mined by default (-rejectunknowninputscripts); with that off it gets no allowance:
  * every key and hash that no signature proves, every script byte past a little room for opcodes
  * and numbers, and every witness byte past the free ones count as datacarrier bytes.
  *
@@ -74,7 +74,7 @@ std::optional<Revealed> RevealedScript(const CScript& prev_spk, const CTxIn& txi
 
 /**
  * Datacarrier bytes the field budget charges for one input; 0 for key spends. An unknown shape is charged with no allowance,
- * or nothing with -rejectunknownscripts, which refuses it instead. With the keys a
+ * or nothing with -rejectunknowninputscripts, which refuses it instead. With the keys a
  * signature verified against in this input, the larger of the guessed and the verified charge.
  */
 size_t FieldBudgetBytes(const CScript& prev_spk, const CTxIn& txin, const VerifiedKeys* verified_keys = nullptr);

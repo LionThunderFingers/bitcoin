@@ -2345,7 +2345,7 @@ BOOST_AUTO_TEST_CASE(script_DatacarrierBytes_tx_verified_keys)
     const std::vector<VerifiedKeys> verified_both{one, one};
     // The field budget (policy/scriptshape.h) charges an input the larger of its count and this one. The decoy is not
     // a known shape, so by default it is refused and the budget charges it nothing, which is how the rest of this
-    // test sees the verified-key count on its own. With -rejectunknownscripts=0 the budget charges every field and
+    // test sees the verified-key count on its own. With -rejectunknowninputscripts=0 the budget charges every field and
     // witness byte it does not prove, far past the 132 bytes of the verified-key count below.
     const bool prev_reject_unknown{g_reject_unknown_scripts};
     g_reject_unknown_scripts = false;
