@@ -11,7 +11,6 @@
 #include <script/script.h>
 #include <script/solver.h>
 #include <span.h>
-#include <util/strencodings.h>
 
 #include <algorithm>
 #include <set>
@@ -95,9 +94,6 @@ struct ShapeCtx {
         if (last - first != 20) return {};
         return Key(first, last);
     }
-    std::vector<unsigned char> ToPKBytes(const Key& k) const { return k; }
-    std::vector<unsigned char> ToPKHBytes(const Key& k) const { return k; }
-    std::optional<std::string> ToString(const Key& k) const { return HexStr(k); }
     miniscript::MiniscriptContext MsContext() const { return m_ctx; }
 };
 
@@ -377,7 +373,7 @@ bool MatchPowPeg(const Ops& ops, size_t& data_bytes, Kind kind)
     return true;
 }
 
-/** Liquid federation: `m <k>... n CMS OP_IFDUP OP_NOTIF <t> CSV OP_VERIFY m2 <k>... n2 CMS OP_ENDIF`; the federation keys are exempt from the budget. */
+/** Liquid federation: `m <k>... n CMS OP_IFDUP OP_NOTIF <t> CSV OP_VERIFY m2 <k>... n2 CMS OP_ENDIF`. Named for logs; its keys pay the field budget like any shape's. */
 bool MatchLiquidFederation(const Ops& ops, Kind kind)
 {
     size_t i{0};
@@ -642,8 +638,8 @@ Analysis Analyze(const CScript& script, Kind kind, const std::vector<std::vector
         // the DATA push is counted below, not as a field; the keys are the fields
         a.fields = std::min(a.fields, m.shape == "tagged-2of2" ? size_t{2} : size_t{1});
     }
-    if (m.shape == "anyone-after-checks") {
-        // nothing to prove; the witness carries at most the preimage
+    if (m.shape.find("anyone-after-checks") != std::string::npos) {
+        // nothing to prove; the witness carries at most the preimage, on its own or as a branch
         for (const auto& item : items) {
             if (item.size() > 32) a.known = false;
         }

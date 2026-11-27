@@ -465,6 +465,14 @@ BOOST_AUTO_TEST_CASE(unknown_shapes_are_charged)
     // and 1 script byte past the free 32. Counting each push of k0 would have proven 9 signatures and charged 1.
     BOOST_CHECK_EQUAL(a.data_bytes, 584U + 495U + 1U);
 
+    // Anyone-can-spend behind a hash check holds at most the preimage, as one branch of a script too.
+    CScript open_branch;
+    open_branch << OP_IF << OP_SHA256 << Hash32(3) << OP_EQUALVERIFY << OP_1 << OP_ELSE << Key33(4) << OP_CHECKSIG << OP_ENDIF;
+    a = Analyze(open_branch, Kind::P2WSH, {Item(32, 0x31), Item{1}}, 5);
+    BOOST_CHECK(a.known);
+    a = Analyze(open_branch, Kind::P2WSH, {Item(40, 0x31), Item{1}}, 5);
+    BOOST_CHECK(!a.known);
+
     // A known shape keeps its allowance and its item proofs: or_d(pk, and_v(v:pkh, older)) recovery spend.
     CScript liana;
     liana << Key33(1) << OP_CHECKSIG << OP_IFDUP << OP_NOTIF << OP_DUP << OP_HASH160 << Hash20(2) << OP_EQUALVERIFY << OP_CHECKSIGVERIFY << 144 << OP_CHECKSEQUENCEVERIFY << OP_ENDIF;
