@@ -22,6 +22,7 @@ from test_framework.script import (
     OP_CHECKSIG,
     OP_CHECKSIGVERIFY,
     OP_DROP,
+    OP_DUP,
     OP_ELSE,
     OP_ENDIF,
     OP_EQUALVERIFY,
@@ -64,12 +65,12 @@ class ScriptWhitelistTest(BitcoinTestFramework):
     def set_test_params(self):
         self.num_nodes = 3
         self.setup_clean_chain = True
-        # The framework starts nodes with -corepolicy, which soft-sets the shape check and the datacarrier
-        # count off; set the Knots policy explicitly, like the other Knots policy tests do.
+        # The framework starts nodes with -corepolicy, which soft-sets the shape check, the charge for unknown
+        # shapes and the datacarrier count off; set the Knots policy explicitly, like the other Knots policy tests do.
         knots = ["-datacarrierfullcount=1", "-acceptnonstddatacarrier=0", "-datacarriersize=83", "-datacarriercost=1"]
         self.extra_args = [
             knots + ["-rejectunknownscripts=1"],
-            knots + ["-rejectunknownscripts=0", "-debug=mempool"],
+            knots + ["-rejectunknownscripts=0", "-chargeunknownscripts=1", "-debug=mempool"],
             knots + ["-rejectunknownscripts=1", "-unprovenfieldallowance=14"],
         ]
 
@@ -184,6 +185,16 @@ class ScriptWhitelistTest(BitcoinTestFramework):
         dummies = [bytes([0x30]) + bytes(64) for _ in range(13)]
         # with the shape check off (node 1), #422/#470's unproven-key count still refuses it: only one of its 15 keys signs
         self.check("dummy-push fallback", self.p2wsh_tx(fallback, lambda h: [b"", ecdsa(k1, h)] + dummies), [UNKNOWN, EXCEEDED, UNKNOWN])
+
+        self.log.info("An unknown shape is charged instead of refused where the shape check is off (node 1)")
+        # BIP 199 HTLC with HASH160, not on the list: its witness proves every field, so node 1 relays it
+        secret = b"\x24" * 32
+        htlc = CScript([OP_IF, OP_HASH160, hash160(secret), OP_EQUALVERIFY, OP_DUP, OP_HASH160, hash160(pk1), OP_ELSE, 10,
+                        OP_CHECKSEQUENCEVERIFY, OP_DROP, OP_DUP, OP_HASH160, hash160(pk2), OP_ENDIF, OP_EQUALVERIFY, OP_CHECKSIG])
+        self.check("BIP 199 HASH160 HTLC claim", self.p2wsh_tx(htlc, lambda h: [ecdsa(k1, h), pk1, secret, b"\x01"]), [UNKNOWN, None, UNKNOWN])
+        # ten fake keys behind a dropped item: #422 lets ten unproven keys through, an unknown shape gets no allowance
+        ten_fakes = CScript([OP_DROP, OP_1] + [fake_key(i) for i in range(10)] + [pk1, 11, OP_CHECKMULTISIG])
+        self.check("unknown 1-of-11 carrier", self.p2wsh_tx(ten_fakes, lambda h: [b"", ecdsa(k1, h), b"\x01"]), [UNKNOWN, EXCEEDED, UNKNOWN])
 
         self.log.info("A dead branch holding data: refused as unknown; node 1 relays it and logs the shape")
         dead = CScript([OP_1, OP_NOTIF, b"\xaa" * 80, OP_ENDIF, OP_1])

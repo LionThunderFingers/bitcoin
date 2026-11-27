@@ -13,6 +13,7 @@
 #include <key.h>
 #include <policy/policy.h>
 #include <policy/scriptshape.h>
+#include <policy/settings.h>
 #include <rpc/util.h>
 #include <script/script.h>
 #include <script/script_error.h>
@@ -2343,11 +2344,18 @@ BOOST_AUTO_TEST_CASE(script_DatacarrierBytes_tx_verified_keys)
     VerifiedKeys one{KeysUpTo(1)};
     const std::vector<VerifiedKeys> verified_both{one, one};
     // The field budget (policy/scriptshape.h) charges an input the larger of its count and this one. The decoy is not
-    // a known shape, so the budget charges it nothing. The honest input's placeholder signature, 72 bytes of 0x01, is
-    // not DER-shaped, so to the budget it is a witness item and not a signature: 72 - 66 = 6 bytes past the free 66.
+    // a known shape, so by default it is refused and the budget charges it nothing, which is how the rest of this
+    // test sees the verified-key count on its own. With -rejectunknownscripts=0 the budget charges every field and
+    // witness byte it does not prove, far past the 132 bytes of the verified-key count below.
+    const bool prev_reject_unknown{g_reject_unknown_scripts};
+    g_reject_unknown_scripts = false;
+    BOOST_CHECK_EQUAL(scriptshape::FieldBudgetBytes(p2wsh, make_tx({&decoy_witness}).vin[0]), 1519U);
+    g_reject_unknown_scripts = true;
+    BOOST_CHECK_EQUAL(scriptshape::FieldBudgetBytes(p2wsh, make_tx({&decoy_witness}).vin[0]), 0U);
+    // The honest input's placeholder signature, 72 bytes of 0x01, is not DER-shaped, so to the budget it is a witness
+    // item and not a signature: 72 - 66 = 6 bytes past the free 66.
     const size_t honest_budget{scriptshape::FieldBudgetBytes(p2wsh, make_tx({&honest_witness}).vin[0])};
     BOOST_CHECK_EQUAL(honest_budget, 6U);
-    BOOST_CHECK_EQUAL(scriptshape::FieldBudgetBytes(p2wsh, make_tx({&decoy_witness}).vin[0]), 0U);
 
     // The decoy sits in input 1 only. The set of input 1 is the one that is consulted for it, and the
     // honest input 0 with its own set adds nothing.
@@ -2424,6 +2432,7 @@ BOOST_AUTO_TEST_CASE(script_DatacarrierBytes_tx_verified_keys)
             }
         }
     }
+    g_reject_unknown_scripts = prev_reject_unknown;
 }
 
 /** A checker that answers as told, so the recorder can be seen to change nothing. */

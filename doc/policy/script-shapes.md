@@ -1,10 +1,14 @@
 # Input Script Shapes
 
-The scripts a transaction reveals when it spends P2SH, P2WSH and tapscript outputs are relayed and
-mined only when they are a *known shape*, and the public keys and hashes in them that no witness
-item proves are counted as data carrier bytes past a small allowance. Both rules live in
-`src/policy/scriptshape.cpp`; the shape check is controlled by `-rejectunknownscripts` (default on,
-turned off by `-corepolicy`).
+The scripts a transaction reveals when it spends P2SH, P2WSH and tapscript outputs are sorted
+into *known shapes* and unknown ones. Unknown shapes are refused by default
+(`-rejectunknownscripts`, on; `-corepolicy` turns it off). The public keys and hashes in a known
+shape that no witness item proves are counted as data carrier bytes past a small allowance. Both
+rules live in `src/policy/scriptshape.cpp`.
+
+With `-rejectunknownscripts=0` an unknown shape is relayed instead, and charged: it gets no
+allowance and pays for every byte nothing proves (see *Unknown shapes* below).
+`-chargeunknownscripts=0` (a debug option, which `-corepolicy` sets) relays it uncharged.
 
 ## Why
 
@@ -46,11 +50,12 @@ A revealed script is known when it is one of:
 
 Anything else is an unknown shape and the transaction is refused with
 `bad-witness-script-unknown` (P2WSH, tapscript) or `bad-txns-input-script-unknown` (P2SH). With
-`-rejectunknownscripts=0` the shape is logged under the `mempool` debug category instead.
+`-rejectunknownscripts=0` it relays instead, charged as described under *Unknown shapes* below,
+and is logged under the `mempool` debug category.
 
-Witness items a known script consumes must be a signature, a key, a preimage (up to 65 bytes,
-since a hash check without a size guard takes any), a small number or empty; any other item
-refuses the transaction with `...witness-item-type`. Which items count as signatures is the
+By default, witness items a known script consumes must be a signature, a key, a
+preimage (up to 65 bytes, since a hash check without a size guard takes any), a small number or
+empty; any other item refuses the transaction with `...witness-item-type`. Which items count as signatures is the
 script kind's call: a DER signature with its sighash byte under P2SH and P2WSH, a 64- or 65-byte
 BIP340 signature in tapscript. A 64-byte preimage is no signature where ECDSA checks it.
 
@@ -75,6 +80,19 @@ signature therefore counts 9 keys, 297 bytes, and does not relay at the default 
 2-of-3, an 8-of-15 or a Liquid federation spend on its signed path count nothing. The same
 layouts spent with few signatures pay for the keys they leave unsigned: there are no exemptions
 a copy of a script could inherit.
+
+## Unknown shapes
+
+With `-rejectunknownscripts=0`, nothing says which parts of an unknown script are spending
+conditions, so it is charged for all of them. Its keys and hashes are fields with no allowance,
+and only a signature or a key one verified against proves one: a preimage or any other item could
+be junk matched to a junk field. Once the scripts have run, a key that verified proves one
+signature however often the script names it, since an unknown script can drop the rest of its
+witness. Script bytes other than keys and hashes are counted past 32 per input, room for the
+opcodes and timelock of an HTLC, so data pushes and opcodes in a branch that never runs pay.
+Witness bytes other than signatures and signing keys are counted past the free 66, items of 4
+bytes or less included. A contract that is not on the list is charged about one field and relays
+there; a script built to carry data pays for it whatever its shape.
 
 ## What is not covered
 
