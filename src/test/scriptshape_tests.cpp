@@ -465,6 +465,25 @@ BOOST_AUTO_TEST_CASE(unknown_shapes_are_charged)
     // and 1 script byte past the free 32. Counting each push of k0 would have proven 9 signatures and charged 1.
     BOOST_CHECK_EQUAL(a.data_bytes, 584U + 495U + 1U);
 
+    // The same in tapscript, where keys and the junk are 32 and 64 bytes: 8 * 64 + 66 = 578 witness bytes, 512 past the
+    // free 66; 15 of 16 fields of 32 bytes unproven, 480; 1 script byte past the free 32.
+    const Item x0{Key32(9)};
+    CScript repeated_leaf;
+    repeated_leaf << OP_IF;
+    for (int i{0}; i < 8; ++i) repeated_leaf << x0 << OP_CHECKSIG;
+    for (int i{0}; i < 7; ++i) repeated_leaf << Hash32(i + 1);
+    repeated_leaf << OP_ELSE << OP_DROP;
+    for (int i{0}; i < 4; ++i) repeated_leaf << OP_2DROP;
+    repeated_leaf << x0 << OP_CHECKSIG << OP_ENDIF;
+    Items junk_schnorr{Schnorr()};
+    for (int i{0}; i < 8; ++i) junk_schnorr.emplace_back(64, 0x5c);
+    junk_schnorr.emplace_back(66, 0x66);
+    junk_schnorr.emplace_back();
+    const VerifiedKeys only_x0{x0};
+    a = Analyze(repeated_leaf, Kind::TAPSCRIPT, junk_schnorr, 5, &only_x0);
+    BOOST_CHECK(!a.known);
+    BOOST_CHECK_EQUAL(a.data_bytes, 512U + 480U + 1U);
+
     // Anyone-can-spend behind a hash check holds at most the preimage, as one branch of a script too.
     CScript open_branch;
     open_branch << OP_IF << OP_SHA256 << Hash32(3) << OP_EQUALVERIFY << OP_1 << OP_ELSE << Key33(4) << OP_CHECKSIG << OP_ENDIF;
