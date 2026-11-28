@@ -415,9 +415,11 @@ bool IsWitnessKey(const std::vector<unsigned char>& item, Kind kind)
 //! Keys the script keeps for a signature check after hashing them: `OP_DUP OP_HASH160 <20 bytes>`.
 size_t KeyHashChecks(const Ops& ops)
 {
+    // A key the witness supplies is copied and hashed before it signs: `OP_DUP OP_HASH160` in a pkh, or `OP_OVER
+    // OP_HASH160` where the hash to match is already on the stack (the custodial index switch).
     size_t n{0};
-    for (size_t i{0}; i + 2 < ops.size(); ++i) {
-        if (ops[i].op == OP_DUP && ops[i + 1].op == OP_HASH160 && ops[i + 2].IsPushOf(20)) ++n;
+    for (size_t i{0}; i + 1 < ops.size(); ++i) {
+        if ((ops[i].op == OP_DUP || ops[i].op == OP_OVER) && ops[i + 1].op == OP_HASH160) ++n;
     }
     return n;
 }
@@ -597,9 +599,17 @@ Analysis Analyze(const CScript& script, Kind kind, const std::vector<std::vector
         // NULLFAIL a signature-shaped item it checks must verify, so each push that verified stays a signature there.
         if (!a.known) verified = script_keys.size();
         // A key in the witness counts only as far as the script hashes keys for a signature check: a further copy of
-        // a key that verified would otherwise buy credit for one more signature-shaped item.
+        // a key that verified would otherwise buy credit for one more signature-shaped item. In an unknown shape, which
+        // can hash and drop as it likes, each distinct key the script does not name counts once.
         size_t witness_keys{0};
-        for (const auto& item : items) witness_keys += IsWitnessKey(item, kind) && verified_keys->count(item);
+        std::set<std::vector<unsigned char>> distinct_witness_keys;
+        for (const auto& item : items) {
+            if (!IsWitnessKey(item, kind) || !verified_keys->count(item)) continue;
+            ++witness_keys;
+            if (!script_keys.count(item)) distinct_witness_keys.insert(item);
+        }
+
+        if (!a.known) witness_keys = distinct_witness_keys.size();
         verified += std::min(witness_keys, KeyHashChecks(ops));
         credit = std::min(credit, verified);
     }
