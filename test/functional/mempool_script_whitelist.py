@@ -239,6 +239,10 @@ class ScriptWhitelistTest(BitcoinTestFramework):
                 tx.wit.vtxinwit[i].scriptWitness.stack = [sign_schnorr(kb.get_bytes(), sighash), sign_schnorr(ka.get_bytes(), sighash), bytes(tagged), control2]
             self.check(f"tagged 2-of-2, {n} input(s)", tx, expect)
 
+        self.log.info("The allowance is a regular option and is checked at startup")
+        self.stop_node(0)
+        self.nodes[0].assert_start_raises_init_error(["-unprovenfieldallowance=-1"], "Error: unprovenfieldallowance cannot be negative")
+
 
 if __name__ == "__main__":
     ScriptWhitelistTest(__file__).main()
