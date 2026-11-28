@@ -74,6 +74,22 @@ BOOST_AUTO_TEST_CASE(mainnet_vectors)
             BOOST_CHECK_MESSAGE(a.shape == t["expect_shape"].get_str(), name << ": shape " << a.shape << " expected " << t["expect_shape"].get_str());
         }
         if (t["known"].get_bool()) {
+            // Once the scripts have run, a spend whose keys all verified is charged no more than before: every key
+            // the script names and every key-sized witness item is taken to have verified.
+            const Kind kind{KindOf(t["kind"].get_str())};
+            VerifiedKeys all_keys;
+            CScript::const_iterator pc{script.begin()};
+            opcodetype op;
+            std::vector<unsigned char> push;
+            while (script.GetOp(pc, op, push)) {
+                if (push.size() == (kind == Kind::TAPSCRIPT ? 32U : 33U) || (kind == Kind::P2SH && push.size() == 65)) all_keys.insert(push);
+            }
+            for (const Item& it : items) {
+                if (it.size() == (kind == Kind::TAPSCRIPT ? 32U : 33U)) all_keys.insert(it);
+            }
+            const Analysis after{Analyze(script, kind, items, DEFAULT_UNPROVEN_FIELD_ALLOWANCE, &all_keys)};
+            BOOST_CHECK_MESSAGE(after.data_bytes <= a.data_bytes, name << ": charged " << after.data_bytes << " after the scripts ran, "
+                                << a.data_bytes << " before, txid " << t["txid"].get_str());
             BOOST_CHECK_MESSAGE(a.items_typed, name << ": untyped witness item, txid " << t["txid"].get_str());
             if (t.exists("data_bytes")) {
                 BOOST_CHECK_MESSAGE(a.data_bytes == t["data_bytes"].getInt<size_t>(), name << ": data_bytes " << a.data_bytes);
@@ -490,6 +506,22 @@ BOOST_AUTO_TEST_CASE(unknown_shapes_are_charged)
     a = Analyze(repeated_leaf, Kind::TAPSCRIPT, junk_schnorr, 5, &only_x0);
     BOOST_CHECK(!a.known);
     BOOST_CHECK_EQUAL(a.data_bytes, 512U + 480U + 1U);
+
+    // Witness copies of that key behind cheap key-hash checks (`OP_OVER OP_HASH160`) count once too: one copy is the key
+    // that signed, and the other 8 and 8 junk signatures are witness bytes, 8 * 33 + 8 * 73 = 848, 782 past the free 66.
+    CScript copied;
+    copied << OP_IF;
+    for (int i{0}; i < 9; ++i) copied << OP_CHECKSIG;
+    copied << OP_ELSE;
+    for (int i{0}; i < 9; ++i) copied << OP_OVER << OP_HASH160 << OP_DROP;
+    for (int i{0}; i < 8; ++i) copied << OP_2DROP;
+    copied << OP_DROP << k0 << OP_CHECKSIG << OP_ENDIF;
+    Items copies{Der()};
+    for (int i{0}; i < 9; ++i) copies.push_back(k0);
+    for (int i{0}; i < 8; ++i) copies.push_back(junk73);
+    a = Analyze(copied, Kind::P2WSH, copies, 5, &only_k0);
+    BOOST_CHECK(!a.known);
+    BOOST_CHECK_GE(a.data_bytes, 8U * 33 + 8 * 73 - MAX_FREE_WITNESS_BYTES);
 
     // Anyone-can-spend behind a hash check holds at most the preimage, as one branch of a script too, when the spend
     // takes that branch. The selector, the last item, says which that is: the other branch is spent with a signature,

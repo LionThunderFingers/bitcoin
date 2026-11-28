@@ -77,8 +77,8 @@ rest are counted as data carrier bytes at the average field size. Witness items 
 signatures (preimages, keys, selectors) are free up to 66 bytes per input, two keys' worth, and
 items of 4 bytes or less (selectors and numbers) are not counted in a known shape; past that they
 are counted too, except a key a signature verified against (one per signature, for a
-key the script hashes with `OP_DUP OP_HASH160`; once the scripts have run, only a key that really
-verified), so a chain of hash checks satisfied with chosen preimages pays like
+key the script copies and hashes, `OP_DUP OP_HASH160` or `OP_OVER OP_HASH160`; once the scripts
+have run, only a key that really verified), so a chain of hash checks satisfied with chosen preimages pays like
 any other payload. Template data pushes (the tag of a tagged leaf, the PowPeg Flyover prefix)
 are counted whole. These bytes join the existing data carrier count, so `-datacarriersize`
 bounds them per transaction and `-datacarriercost` prices them; where the script-level count
