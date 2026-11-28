@@ -8,7 +8,7 @@ rules live in `src/policy/scriptshape.cpp`.
 
 With `-rejectunknowninputscripts=0` an unknown shape is relayed instead, and charged: it gets no
 allowance and pays for every byte nothing proves (see *Unknown shapes* below).
-`-chargeunknowninputscripts=0` (a debug option, which `-corepolicy` sets) relays it uncharged.
+`-chargeunknowninputscripts=0` relays it uncharged, and `-corepolicy` sets it.
 
 ## Why
 
@@ -71,8 +71,8 @@ Every public key and hash push in a known script is a field. Each signature in t
 proves one field, as far as the script can check signatures (one per `OP_CHECKSIG`-family
 opcode, m per m-of-n `OP_CHECKMULTISIG`), and once the scripts have run no more than verified
 against a key; signature-shaped items past that are ordinary witness bytes. Fields past the
-proven ones are free up to an allowance of 5 per input (`-unprovenfieldallowance`, a debug
-option) plus one for every signature beyond the first; the
+proven ones are free up to an allowance of 5 per input (`-unprovenfieldallowance`; a large value
+turns the budget off) plus one for every signature beyond the first; the
 rest are counted as data carrier bytes at the average field size. Witness items other than
 signatures (preimages, keys, selectors) are free up to 66 bytes per input, two keys' worth, and
 items of 4 bytes or less (selectors and numbers) are not counted in a known shape; past that they
