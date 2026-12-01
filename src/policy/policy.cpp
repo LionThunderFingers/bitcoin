@@ -699,6 +699,8 @@ std::pair<size_t, size_t> DatacarrierBytes(const CTransaction& tx, const CCoinsV
         ret.second += dcb.second;
     }
     if (::g_reject_bpub) ret.second += BPUBBytes(tx);
+    // Merkle path nodes look like hashes, so they are charged like the other data that looks like keys
+    ret.first += TaprootControlBytes(tx, view);
     for (size_t i{tx.vout.size()}; i; ) {
         const CTxOut& txout = tx.vout[--i];
         const auto dcb = txout.scriptPubKey.DatacarrierBytes(tx.vout.size() - i);
@@ -724,6 +726,7 @@ int32_t CalculateExtraTxWeight(const CTransaction& tx, const CCoinsViewCache& vi
             }
         }
         if (::g_reject_bpub) mod_weight += int64_t(BPUBBytes(tx)) * (weight_per_data_byte - 1);
+        mod_weight += int64_t(TaprootControlBytes(tx, view)) * (weight_per_data_byte - 1);
         if (weight_per_data_byte > WITNESS_SCALE_FACTOR) {
             for (size_t i{tx.vout.size()}; i; ) {
                 const CTxOut& txout = tx.vout[--i];
@@ -737,6 +740,31 @@ int32_t CalculateExtraTxWeight(const CTransaction& tx, const CCoinsViewCache& vi
 }
 
 bool g_reject_bpub{DEFAULT_REJECT_BPUB};
+unsigned int g_taproot_control_free_nodes{DEFAULT_TAPROOT_CONTROL_FREE_NODES};
+
+size_t TaprootControlBytes(const CTransaction& tx, const CCoinsViewCache& view)
+{
+    if (g_taproot_control_free_nodes >= TAPROOT_CONTROL_MAX_NODE_COUNT) return 0;
+    size_t bytes{0};
+    for (const CTxIn& txin : tx.vin) {
+        // Native P2TR only. The prevout script is the program itself, so a P2SH-wrapped one is not seen here.
+        int witness_version;
+        std::vector<unsigned char> program;
+        if (!view.AccessCoin(txin.prevout).out.scriptPubKey.IsWitnessProgram(witness_version, program)) continue;
+        if (witness_version != 1 || program.size() != WITNESS_V1_TAPROOT_SIZE) continue;
+
+        Span stack{txin.scriptWitness.stack};
+        if (stack.size() >= 2 && !stack.back().empty() && stack.back()[0] == ANNEX_TAG) {
+            SpanPopBack(stack);
+        }
+        if (stack.size() < 2) continue;  // key-path spend
+        const size_t control_size{stack.back().size()};
+        if (control_size < TAPROOT_CONTROL_BASE_SIZE || (control_size - TAPROOT_CONTROL_BASE_SIZE) % TAPROOT_CONTROL_NODE_SIZE != 0) continue;
+        const size_t nodes{(control_size - TAPROOT_CONTROL_BASE_SIZE) / TAPROOT_CONTROL_NODE_SIZE};
+        if (nodes > g_taproot_control_free_nodes) bytes += (nodes - g_taproot_control_free_nodes) * TAPROOT_CONTROL_NODE_SIZE;
+    }
+    return bytes;
+}
 
 static bool IsBPUBHeader(const std::vector<unsigned char>& head)
 {

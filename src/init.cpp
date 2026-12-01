@@ -710,6 +710,7 @@ void SetupServerArgs(ArgsManager& argsman, bool can_listen_ipc)
                              DEFAULT_ACCEPT_NON_STD_DATACARRIER),
                    ArgsManager::ALLOW_ANY, OptionsCategory::NODE_RELAY);
     argsman.AddArg("-rejectbpub", strprintf("Count the witness scripts of inputs that carry BPUB spam in their multisig keys as non-standard data carrier bytes (default: %u)", DEFAULT_REJECT_BPUB), ArgsManager::ALLOW_ANY, OptionsCategory::NODE_RELAY);
+    argsman.AddArg("-taprootcontrolfreenodes=<n>", strprintf("Merkle path nodes in a taproot script-path control block that relay free; each node past this counts as 32 datacarrier bytes. 7 or more never charges, because the policy script flags cap a control block at 7 merkle nodes. -notaprootcontrolfreenodes means 0: no free nodes, every node is charged (default: %u)", DEFAULT_TAPROOT_CONTROL_FREE_NODES), ArgsManager::ALLOW_ANY, OptionsCategory::NODE_RELAY);
     argsman.AddArg("-acceptnonstdtxn", strprintf("Relay and mine \"non-standard\" transactions (default: %u)", DEFAULT_ACCEPT_NON_STD_TXN), ArgsManager::ALLOW_ANY, OptionsCategory::NODE_RELAY);
     argsman.AddArg("-acceptunknownwitness",
                    strprintf("Relay transactions sending to unknown/future witness script versions (default: %u)", DEFAULT_ACCEPTUNKNOWNWITNESS),
@@ -881,6 +882,7 @@ void InitParameterInteraction(ArgsManager& args)
         args.SoftSetArg("-datacarriercost", "0.25");
         args.SoftSetArg("-datacarrierfullcount", "0");
         args.SoftSetArg("-rejectdeadbranches", "0");
+        args.SoftSetArg("-taprootcontrolfreenodes", "128");
         args.SoftSetArg("-maxtxlegacysigops", strprintf("%s", std::numeric_limits<unsigned int>::max()));
         args.SoftSetArg("-maxscriptsize", strprintf("%s", std::numeric_limits<unsigned int>::max()));
         args.SoftSetArg("-mempooltruc", "enforce");
@@ -1222,6 +1224,13 @@ bool AppInitParameterInteraction(const ArgsManager& args)
         g_weight_per_data_byte = ((*parsed * WITNESS_SCALE_FACTOR) + 99) / 100;
     }
     g_reject_bpub = args.GetBoolArg("-rejectbpub", DEFAULT_REJECT_BPUB);
+    if (const auto free_nodes_arg{args.GetArg("-taprootcontrolfreenodes")}) {
+        const auto free_nodes{ToIntegral<unsigned int>(*free_nodes_arg)};
+        if (!free_nodes) {
+            return InitError(strprintf(_("Invalid -taprootcontrolfreenodes value '%s': must be an integer from 0 to %u"), *free_nodes_arg, std::numeric_limits<unsigned int>::max()));
+        }
+        g_taproot_control_free_nodes = *free_nodes;
+    }
 
     if (auto err = args.AssignIntArgToVar("maxscriptsize", g_script_size_policy_limit); !err) {
         return InitError(util::ErrorString(err));

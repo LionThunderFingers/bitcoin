@@ -247,6 +247,17 @@ extern bool g_reject_bpub;
 /** Witness script bytes of the inputs whose 1-of-N multisig keys carry BPUB spam. */
 size_t BPUBBytes(const CTransaction& tx);
 
+/** Default for -taprootcontrolfreenodes */
+static constexpr unsigned int DEFAULT_TAPROOT_CONTROL_FREE_NODES{3};
+extern unsigned int g_taproot_control_free_nodes;
+/**
+ * Bytes of merkle path in the taproot script-path control blocks of native P2TR inputs, past the first
+ * g_taproot_control_free_nodes nodes of each control block, at 32 bytes per node. The nodes only have to
+ * be the siblings the output key was built from, so they can carry arbitrary data. A malformed control
+ * block size, a key-path spend, and any other kind of input count nothing here.
+ */
+size_t TaprootControlBytes(const CTransaction& tx, const CCoinsViewCache& view);
+
 std::pair<CScript, unsigned int> GetScriptForTransactionInput(CScript prevScript, const CTxIn&);
 
 /** Per-input result of the static datacarrier count (verified_keys == nullptr), cached so the
