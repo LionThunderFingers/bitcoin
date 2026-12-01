@@ -1582,4 +1582,113 @@ BOOST_AUTO_TEST_CASE(bpub_bytes)
     BOOST_CHECK_EQUAL(BPUBBytes(CTransaction{two_of_n}), 0U);
 }
 
+BOOST_AUTO_TEST_CASE(taproot_control_bytes)
+{
+    // Put the global back however the test ends
+    struct Restore {
+        unsigned int saved{g_taproot_control_free_nodes};
+        ~Restore() { g_taproot_control_free_nodes = saved; }
+    } restore;
+    const CScript p2tr{CScript() << OP_1 << std::vector<unsigned char>(32, 7)};
+    const CScript leaf{CScript() << OP_TRUE};
+    const std::vector<unsigned char> sig(64, 1), leaf_bytes{leaf.begin(), leaf.end()};
+    const auto control_of = [](size_t size) { return std::vector<unsigned char>(size, 0xc0); };
+    const auto nodes_of = [&](size_t nodes) { return control_of(TAPROOT_CONTROL_BASE_SIZE + TAPROOT_CONTROL_NODE_SIZE * nodes); };
+
+    CCoinsView coins_dummy;
+    CCoinsViewCache coins{&coins_dummy};
+    uint32_t next_input{0};
+    // A transaction with one input per witness, each spending an output of the given kind
+    const auto make_tx = [&](const std::vector<std::pair<CScript, std::vector<std::vector<unsigned char>>>>& inputs) {
+        CMutableTransaction tx;
+        for (const auto& [spk, stack] : inputs) {
+            CTxIn& txin{tx.vin.emplace_back(COutPoint{Txid::FromUint256(uint256::ONE), next_input++})};
+            txin.scriptWitness.stack = stack;
+            coins.AddCoin(txin.prevout, Coin{CTxOut{1000, spk}, 1, false}, false);
+        }
+        return CTransaction{tx};
+    };
+    const auto script_path = [&](const std::vector<unsigned char>& control) {
+        return std::pair{p2tr, std::vector<std::vector<unsigned char>>{sig, leaf_bytes, control}};
+    };
+
+    // Each node past the free depth is 32 bytes, for k = 0..8 and every free depth up to 8
+    for (unsigned int free_nodes{0}; free_nodes <= 8; ++free_nodes) {
+        g_taproot_control_free_nodes = free_nodes;
+        for (size_t k{0}; k <= 8; ++k) {
+            const CTransaction tx{make_tx({script_path(nodes_of(k))})};
+            const size_t expected{k > free_nodes ? 32 * (k - free_nodes) : 0};
+            BOOST_CHECK_EQUAL(TaprootControlBytes(tx, coins), expected);
+            // The leaf here is OP_TRUE and counts nothing itself, so the whole count is the control block's, in
+            // the part that is limited like the other key-like data and is not non-standard by itself
+            const auto dcb{DatacarrierBytes(tx, coins)};
+            BOOST_CHECK_EQUAL(dcb.first, expected);
+            BOOST_CHECK_EQUAL(dcb.second, 0U);
+            BOOST_CHECK_EQUAL(CalculateExtraTxWeight(tx, coins, 4), int32_t(expected * 3));
+            BOOST_CHECK_EQUAL(CalculateExtraTxWeight(tx, coins, 1), 0);
+        }
+    }
+
+    // The default depth is 3
+    g_taproot_control_free_nodes = DEFAULT_TAPROOT_CONTROL_FREE_NODES;
+    BOOST_CHECK_EQUAL(DEFAULT_TAPROOT_CONTROL_FREE_NODES, 3U);
+    BOOST_CHECK_EQUAL(TaprootControlBytes(make_tx({script_path(nodes_of(3))}), coins), 0U);
+    BOOST_CHECK_EQUAL(TaprootControlBytes(make_tx({script_path(nodes_of(4))}), coins), 32U);
+    BOOST_CHECK_EQUAL(TaprootControlBytes(make_tx({script_path(nodes_of(7))}), coins), 128U);
+    BOOST_CHECK_EQUAL(TaprootControlBytes(make_tx({script_path(nodes_of(128))}), coins), 32U * 125);
+
+    // A control block that is not 33 + 32k bytes is charged nothing here
+    for (const size_t size : {size_t{0}, size_t{1}, size_t{32}, size_t{34}, size_t{64}, size_t{66}, size_t{33 + 32 * 5 - 1}, size_t{33 + 32 * 5 + 1}, size_t{33 + 32 * 7 + 31}}) {
+        BOOST_CHECK_EQUAL(TaprootControlBytes(make_tx({script_path(control_of(size))}), coins), 0U);
+    }
+
+    // Key-path spends charge nothing, with or without an annex
+    BOOST_CHECK_EQUAL(TaprootControlBytes(make_tx({{p2tr, {sig}}}), coins), 0U);
+    BOOST_CHECK_EQUAL(TaprootControlBytes(make_tx({{p2tr, {sig, {0x50, 1, 2}}}}), coins), 0U);
+    BOOST_CHECK_EQUAL(TaprootControlBytes(make_tx({{p2tr, {}}}), coins), 0U);
+
+    // An annex is dropped first: the control block is the item before it, and an annex does not stand in for it
+    const std::vector<unsigned char> annex{0x50, 9, 9, 9};
+    BOOST_CHECK_EQUAL(TaprootControlBytes(make_tx({{p2tr, {sig, leaf_bytes, nodes_of(6), annex}}}), coins), 96U);
+    BOOST_CHECK_EQUAL(TaprootControlBytes(make_tx({{p2tr, {sig, leaf_bytes, nodes_of(0), std::vector<unsigned char>(33 + 32 * 6, 0x50)}}}), coins), 0U);
+    // An empty last item is not an annex
+    BOOST_CHECK_EQUAL(TaprootControlBytes(make_tx({{p2tr, {sig, leaf_bytes, nodes_of(6), {}}}}), coins), 0U);
+
+    // Only a native P2TR output is looked at
+    BOOST_CHECK_EQUAL(TaprootControlBytes(make_tx({{GetScriptForDestination(WitnessV0ScriptHash{leaf}), {sig, leaf_bytes, nodes_of(7)}}}), coins), 0U);
+    BOOST_CHECK_EQUAL(TaprootControlBytes(make_tx({{CScript() << OP_1 << std::vector<unsigned char>(33, 7), {sig, leaf_bytes, nodes_of(7)}}}), coins), 0U);
+    BOOST_CHECK_EQUAL(TaprootControlBytes(make_tx({{CScript() << OP_2 << std::vector<unsigned char>(32, 7), {sig, leaf_bytes, nodes_of(7)}}}), coins), 0U);
+    BOOST_CHECK_EQUAL(TaprootControlBytes(make_tx({{GetScriptForDestination(ScriptHash{CScript() << OP_0 << std::vector<unsigned char>(20, 7)}), {sig, leaf_bytes, nodes_of(7)}}}), coins), 0U);
+    {
+        // A P2SH-wrapped P2TR program is not native, whatever the scriptSig and witness say
+        CMutableTransaction wrapped;
+        const CScript& redeem{p2tr};
+        CTxIn& txin{wrapped.vin.emplace_back(COutPoint{Txid::FromUint256(uint256::ONE), next_input++})};
+        txin.scriptSig = CScript() << std::vector<unsigned char>(redeem.begin(), redeem.end());
+        txin.scriptWitness.stack = {sig, leaf_bytes, nodes_of(7)};
+        coins.AddCoin(txin.prevout, Coin{CTxOut{1000, GetScriptForDestination(ScriptHash{redeem})}, 1, false}, false);
+        BOOST_CHECK_EQUAL(TaprootControlBytes(CTransaction{wrapped}, coins), 0U);
+    }
+    // An input with no coin counts nothing
+    {
+        CMutableTransaction missing;
+        missing.vin.emplace_back(COutPoint{Txid::FromUint256(uint256::ZERO), 99}).scriptWitness.stack = {sig, leaf_bytes, nodes_of(7)};
+        BOOST_CHECK_EQUAL(TaprootControlBytes(CTransaction{missing}, coins), 0U);
+    }
+
+    // Inputs add up, and a different kind of input beside them does not change the count
+    BOOST_CHECK_EQUAL(TaprootControlBytes(make_tx({script_path(nodes_of(5)), script_path(nodes_of(5))}), coins), 128U);
+    BOOST_CHECK_EQUAL(TaprootControlBytes(make_tx({script_path(nodes_of(5)), script_path(nodes_of(3)), {p2tr, {sig}}}), coins), 64U);
+    BOOST_CHECK_EQUAL(DatacarrierBytes(make_tx({script_path(nodes_of(5)), script_path(nodes_of(5))}), coins).first, 128U);
+
+    // -taprootcontrolfreenodes at the consensus maximum or more charges nothing, whatever the size
+    for (const unsigned int free_nodes : {128U, 129U, std::numeric_limits<unsigned int>::max()}) {
+        g_taproot_control_free_nodes = free_nodes;
+        BOOST_CHECK_EQUAL(TaprootControlBytes(make_tx({script_path(nodes_of(128)), script_path(nodes_of(7))}), coins), 0U);
+    }
+    // ...and with no free nodes, every one is charged
+    g_taproot_control_free_nodes = 0;
+    BOOST_CHECK_EQUAL(TaprootControlBytes(make_tx({script_path(nodes_of(128))}), coins), 32U * 128);
+}
+
 BOOST_AUTO_TEST_SUITE_END()
