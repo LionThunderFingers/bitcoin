@@ -22,14 +22,18 @@ one rule for all of them.
 
 A revealed script is known when it is one of:
 
-- **Sane miniscript**: `miniscript::FromScript` parses it and `IsSane()` holds (valid top level,
-  satisfiable within the resource limits, non-malleable, no timelock mix, no duplicate keys, needs
-  a signature). Keys are treated as opaque bytes; the P2WSH rules are applied to P2SH redeem
+- **Sane miniscript**: `miniscript::FromScript` parses it, and it is a valid top level, satisfiable
+  within the resource limits, non-malleable and needs a signature. These are `IsSane()` without its
+  duplicate-key and timelock-mix checks, which make a script hard to use rather than a place for
+  data. Keys are treated as opaque bytes; the P2WSH rules are applied to P2SH redeem
   scripts as well.
 - **Sane miniscript behind checks**: leading `<n> OP_CHECKSEQUENCEVERIFY OP_DROP` or
-  `<n> OP_CHECKLOCKTIMEVERIFY OP_DROP` runs and one leading hash check (`OP_SHA256|OP_HASH160|
-  OP_HASH256|OP_RIPEMD160 <hash> OP_EQUALVERIFY`, with or without the `OP_SIZE 32 OP_EQUALVERIFY`
-  guard), and the same checks trailing a sane miniscript (`OP_EQUAL` for a trailing hash). This
+  `<n> OP_CHECKLOCKTIMEVERIFY OP_DROP` runs and leading hash checks (`OP_SHA256|OP_HASH160|
+  OP_HASH256|OP_RIPEMD160 <hash> OP_EQUALVERIFY`, each with or without the `OP_SIZE 32
+  OP_EQUALVERIFY` guard), trailing timelocks and one trailing hash check (`OP_EQUAL` for the last).
+  Each hash is a field, so a chain of them pays for the preimages past the free witness bytes. A
+  bare `OP_1` behind such checks is anyone-can-spend once they pass, and its witness may hold no
+  item over 32 bytes. This
   covers the timelock-first and hash-first scripts of Ark, Core DAO, JoinMarket, Boltz claims and
   batch consolidations without naming them.
 - **Legacy multisig**: `m <key>... n OP_CHECKMULTISIG` with 33- or 65-byte keys, in P2SH only.
@@ -68,8 +72,9 @@ against a key; signature-shaped items past that are ordinary witness bytes. Fiel
 proven ones are free up to an allowance of 5 per input (`-unprovenfieldallowance`, a debug
 option) plus one for every signature beyond the first; the
 rest are counted as data carrier bytes at the average field size. Witness items other than
-signatures (preimages, keys, selectors) are free up to 66 bytes per input, two keys' worth; past
-that they are counted too, except a key a signature verified against (one per signature, for a
+signatures (preimages, keys, selectors) are free up to 66 bytes per input, two keys' worth, and
+items of 4 bytes or less (selectors and numbers) are not counted in a known shape; past that they
+are counted too, except a key a signature verified against (one per signature, for a
 key the script hashes with `OP_DUP OP_HASH160`; once the scripts have run, only a key that really
 verified), so a chain of hash checks satisfied with chosen preimages pays like
 any other payload. Template data pushes (the tag of a tagged leaf, the PowPeg Flyover prefix)

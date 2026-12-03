@@ -11,7 +11,6 @@
 #include <script/script.h>
 #include <script/solver.h>
 #include <span.h>
-#include <util/strencodings.h>
 
 #include <algorithm>
 #include <set>
@@ -95,9 +94,6 @@ struct ShapeCtx {
         if (last - first != 20) return {};
         return Key(first, last);
     }
-    std::vector<unsigned char> ToPKBytes(const Key& k) const { return k; }
-    std::vector<unsigned char> ToPKHBytes(const Key& k) const { return k; }
-    std::optional<std::string> ToString(const Key& k) const { return HexStr(k); }
     miniscript::MiniscriptContext MsContext() const { return m_ctx; }
 };
 
@@ -377,7 +373,7 @@ bool MatchPowPeg(const Ops& ops, size_t& data_bytes, Kind kind)
     return true;
 }
 
-/** Liquid federation: `m <k>... n CMS OP_IFDUP OP_NOTIF <t> CSV OP_VERIFY m2 <k>... n2 CMS OP_ENDIF`; the federation keys are exempt from the budget. */
+/** Liquid federation: `m <k>... n CMS OP_IFDUP OP_NOTIF <t> CSV OP_VERIFY m2 <k>... n2 CMS OP_ENDIF`. Named for logs; its keys pay the field budget like any shape's. */
 bool MatchLiquidFederation(const Ops& ops, Kind kind)
 {
     size_t i{0};
