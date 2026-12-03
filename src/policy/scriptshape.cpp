@@ -454,6 +454,7 @@ Match Classify(const Ops& ops, Kind kind, int depth);
  * selector is a witness item, each branch is a contract path. Fields in the branch not taken stay
  * in the budget.
  */
+// NOLINTNEXTLINE(misc-no-recursion)
 Match MatchBranches(const Ops& ops, Kind kind, int depth)
 {
     Match none;
@@ -485,6 +486,7 @@ Match MatchBranches(const Ops& ops, Kind kind, int depth)
     return m;
 }
 
+// NOLINTNEXTLINE(misc-no-recursion)
 Match Classify(const Ops& ops, Kind kind, int depth)
 {
     Match m;
