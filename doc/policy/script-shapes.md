@@ -69,8 +69,9 @@ BIP340 signature in tapscript. A 64-byte preimage is no signature where ECDSA ch
 
 Every public key and hash push in a known script is a field. Each signature in the witness
 proves one field, as far as the script can check signatures (one per `OP_CHECKSIG`-family
-opcode, m per m-of-n `OP_CHECKMULTISIG`), and once the scripts have run no more than verified
-against a key; signature-shaped items past that are ordinary witness bytes. Fields past the
+opcode, m per m-of-n `OP_CHECKMULTISIG`), and once the scripts have run only the items a check
+accepted as a signature, byte for byte (copies of one included), and no more than verified against
+a key; signature-shaped items past that, a preimage among them, are ordinary witness bytes. Fields past the
 proven ones are free up to an allowance of 5 per input (`-unprovenfieldallowance`; a large value
 turns the budget off) plus one for every signature beyond the first; the
 rest are counted as data carrier bytes at the average field size. Witness items other than

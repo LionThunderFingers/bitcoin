@@ -21,19 +21,26 @@ from test_framework.script import (
     OP_3,
     OP_CHECKMULTISIG,
     OP_CHECKSEQUENCEVERIFY,
+    OP_ADD,
     OP_CHECKSIG,
+    OP_CHECKSIGADD,
     OP_CHECKSIGVERIFY,
     OP_DROP,
     OP_DUP,
     OP_ELSE,
     OP_ENDIF,
+    OP_EQUAL,
     OP_EQUALVERIFY,
+    OP_FROMALTSTACK,
     OP_HASH160,
     OP_IF,
     OP_IFDUP,
     OP_NOTIF,
+    OP_NUMEQUAL,
     OP_SHA256,
     OP_SIZE,
+    OP_SWAP,
+    OP_TOALTSTACK,
     SIGHASH_ALL,
     SIGHASH_DEFAULT,
     LegacySignatureHash,
@@ -226,6 +233,42 @@ class ScriptWhitelistTest(BitcoinTestFramework):
         # rc1's unproven-key count refuses it first, on every node: in a witness script a 65-byte multisig slot is an odd push,
         # counted as data in full, and the datacarrier count runs before the shape check
         self.check("PowPeg layout in P2WSH, 65-byte slots", self.p2wsh_tx(powpeg, lambda h: [b"", ecdsa(k1, h), b""]), [EXCEEDED, EXCEEDED, EXCEEDED])
+
+        self.log.info("Only an item that verified is a signature: eight preimages hashed before a 1-of-9 of one key")
+        # The hash checks consume 64-byte preimages, which are signature-shaped in tapscript, and the script can check nine
+        # signatures. Crediting every item of that shape, because the key that signed is named nine times, would prove
+        # every preimage as a signature and count none of it: with nine different keys, the same spend counts 716
+        # bytes. The spend is real: one valid signature.
+        pres = [bytes([i + 1]) * 64 for i in range(8)]
+        hash_checks = sum([[OP_HASH160, hash160(p), OP_EQUALVERIFY] for p in pres], [])
+
+        def multi_a(keys):
+            return sum([[k, OP_CHECKSIG if i == 0 else OP_CHECKSIGADD] for i, k in enumerate(keys)], []) + [1, OP_NUMEQUAL]
+        # the stack, top first: the preimages for the hash checks, then the signature of the first key, then eight empty slots
+        def tap_items(h):
+            return [b""] * 8 + [sign_schnorr(leafkey.get_bytes(), h)] + pres[::-1]
+        repeated = CScript(hash_checks + multi_a([leaf_x] * 9))
+        self.check("1-of-9 multi_a of one key behind eight hash checks", tapleaf_tx(repeated, tap_items), [EXCEEDED, EXCEEDED, EXCEEDED])
+        distinct = CScript(hash_checks + multi_a([leaf_x] + [compute_xonly_pubkey(new_key().get_bytes())[0] for _ in range(8)]))
+        self.check("the same with nine different keys", tapleaf_tx(distinct, tap_items), [EXCEEDED, EXCEEDED, EXCEEDED])
+        # the P2WSH form: a thresh of one key, with DER-shaped preimages
+        pres_der = [bytes([0x30, 68, 0x02]) + bytes([i + 1]) * 68 for i in range(8)]
+        thresh = CScript(sum([[OP_HASH160, hash160(p), OP_EQUALVERIFY] for p in pres_der], []) + [pk1, OP_CHECKSIG]
+                         + sum([[OP_SWAP, pk1, OP_CHECKSIG, OP_ADD] for _ in range(8)], []) + [1, OP_EQUAL])
+        self.check("thresh(1) of one key behind eight hash checks, P2WSH",
+                   self.p2wsh_tx(thresh, lambda h: [b""] * 8 + [ecdsa(k1, h)] + pres_der[::-1]), [EXCEEDED, EXCEEDED, EXCEEDED])
+        # the key the witness supplies to be hashed, nine times over: pkh checks of one key
+        pkh = hash160(pk1)
+        pkh9 = CScript(sum([[OP_HASH160, hash160(p), OP_EQUALVERIFY] for p in pres_der], [])
+                       + sum([([OP_TOALTSTACK] if i else []) + [OP_DUP, OP_HASH160, pkh, OP_EQUALVERIFY, OP_CHECKSIG] + ([OP_FROMALTSTACK, OP_ADD] if i else []) for i in range(9)], [])
+                       + [1, OP_EQUAL])
+        self.check("nine pkh checks of one key behind eight hash checks, P2WSH",
+                   self.p2wsh_tx(pkh9, lambda h: sum([[b"", pk1] for _ in range(8)], []) + [ecdsa(k1, h), pk1] + pres_der[::-1]), [EXCEEDED, EXCEEDED, EXCEEDED])
+        # honest spends that name one key several times are unaffected: the same signature checked again and again, and
+        # the same key signing with two different sighash types
+        twice = CScript([leaf_x, OP_CHECKSIGVERIFY, leaf_x, OP_CHECKSIG])
+        self.check("a key named twice, one signature twice", tapleaf_tx(twice, lambda h: [sign_schnorr(leafkey.get_bytes(), h)] * 2), [None, None, None])
+        self.check("a key named twice, two signature items", tapleaf_tx(twice, lambda h: [sign_schnorr(leafkey.get_bytes(), h), sign_schnorr(leafkey.get_bytes(), h)]), [None, None, None])
 
         self.log.info("IF <hash check> 1 ELSE <key> CHECKSIG: the key branch is spent with a signature, the hash branch holds at most a 32-byte preimage")
         secret32 = b"S" * 32

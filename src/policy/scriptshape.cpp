@@ -620,12 +620,18 @@ Analysis Analyze(const CScript& script, Kind kind, const std::vector<std::vector
     // hashes for a signature check, and once the scripts have run only a key that verified. Other items (preimages,
     // keys nothing signed for, signature-shaped items past that capacity) prove one each as well while they fit in the
     // free witness bytes, so a hash chain cannot buy proofs with payload; selectors and numbers prove nothing.
+    // Once the scripts have run, only an item a check accepted as a signature, byte for byte, is one. Being shaped like
+    // a signature proves nothing: a hash check takes a preimage of any size, so a 64-byte preimage is shaped like a
+    // BIP340 signature in tapscript and a DER-shaped one is in P2WSH, and a key that verified elsewhere in the script
+    // does not make it one. A copy of a signature that verified carries nothing a chosen item would, so all copies count.
+    const auto proves_signature = [&](const std::vector<unsigned char>& item) {
+        return IsSignature(item, kind) && (!verified_keys || verified_keys->sigs.count(item));
+    };
     size_t credit{0};
-    for (const auto& item : items) credit += IsSignature(item, kind);
+    for (const auto& item : items) credit += proves_signature(item);
     credit = std::min(credit, SignatureCapacity(ops));
     // Once the scripts have run, no more signatures than pushes of a key one verified against, as the unproven-pubkey
-    // count credits them: an item merely shaped like a signature, or a check in a branch the spend does not take,
-    // proves nothing.
+    // count credits them: a check in a branch the spend does not take proves nothing.
     if (verified_keys) {
         size_t verified{0};
         std::set<std::vector<unsigned char>> script_keys;
@@ -659,7 +665,7 @@ Analysis Analyze(const CScript& script, Kind kind, const std::vector<std::vector
     size_t witness_bytes{0}, signatures{0}, signing_keys{0}, item_proofs{0}, small_item_bytes{0};
     for (const auto& item : items) {
         if (!TypedItem(item)) a.items_typed = false;
-        if (signatures < credit && IsSignature(item, kind)) {
+        if (signatures < credit && proves_signature(item)) {
             ++signatures;
             ++a.proven;
         } else if (signing_keys < key_credit && IsWitnessKey(item, kind) && (!verified_keys || verified_keys->count(item))) {
