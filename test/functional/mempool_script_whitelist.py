@@ -5,7 +5,8 @@
 """Test the known-shape policy for revealed input scripts (-rejectunknownscripts) and the unproven field budget.
 
 Node 0 runs the Knots defaults, node 1 has the shape check off (and logs what it would have refused), node 2 has the
-field allowance raised past #422's 10 so the bpub reveal passes the budget there.
+field allowance raised past #422's 10. There the bpub reveal passes the budget, but #422's unproven-key count still
+refuses it: an input is charged the stricter of the two.
 """
 from test_framework.key import ECKey, compute_xonly_pubkey, sign_schnorr
 from test_framework.messages import COutPoint, CTransaction, CTxIn, CTxInWitness, CTxOut
@@ -168,9 +169,10 @@ class ScriptWhitelistTest(BitcoinTestFramework):
         tx.vin[0].scriptSig = CScript([OP_0, ecdsa(k1, sighash), ecdsa(ku, sighash), bytes(redeem)])
         self.check("legacy 2-of-3 uncompressed", tx, [None, None, None])
 
-        self.log.info("The bpub reveal: 1-of-15 is sane miniscript, the budget prices 14 unproven keys")
+        self.log.info("The bpub reveal: 1-of-15 is sane miniscript, refused on every node by the budget or #422's count of 14 unproven keys")
         one_of_15 = CScript([OP_1] + [fake_key(i) for i in range(14)] + [pk1, 15, OP_CHECKMULTISIG])
-        self.check("1-of-15", self.p2wsh_tx(one_of_15, lambda h: [b"", ecdsa(k1, h)]), [EXCEEDED, EXCEEDED, None])
+        # node 2's budget charges nothing at allowance 14, but #422 charges (15 - 1 - 10) * 33 = 132 bytes
+        self.check("1-of-15", self.p2wsh_tx(one_of_15, lambda h: [b"", ecdsa(k1, h)]), [EXCEEDED, EXCEEDED, EXCEEDED])
         one_of_6 = CScript([OP_1] + [fake_key(i) for i in range(5)] + [pk1, 6, OP_CHECKMULTISIG])
         self.check("1-of-6 (at the allowance)", self.p2wsh_tx(one_of_6, lambda h: [b"", ecdsa(k1, h)]), [None, None, None])
         one_of_7 = CScript([OP_1] + [fake_key(i) for i in range(6)] + [pk1, 7, OP_CHECKMULTISIG])
@@ -180,7 +182,8 @@ class ScriptWhitelistTest(BitcoinTestFramework):
         self.log.info("bpub's dummy-push fallback: dropped items and a dead branch are not a known shape")
         fallback = CScript([OP_DROP] * 13 + [OP_1] + [fake_key(i) for i in range(14)] + [pk1, 15, OP_CHECKMULTISIG, OP_IF, OP_1, OP_ELSE] + [OP_CHECKSIG] * 13 + [OP_ENDIF])
         dummies = [bytes([0x30]) + bytes(64) for _ in range(13)]
-        self.check("dummy-push fallback", self.p2wsh_tx(fallback, lambda h: [b"", ecdsa(k1, h)] + dummies), [UNKNOWN, None, UNKNOWN])
+        # with the shape check off (node 1), #422/#470's unproven-key count still refuses it: only one of its 15 keys signs
+        self.check("dummy-push fallback", self.p2wsh_tx(fallback, lambda h: [b"", ecdsa(k1, h)] + dummies), [UNKNOWN, EXCEEDED, UNKNOWN])
 
         self.log.info("A dead branch holding data: refused as unknown; node 1 relays it and logs the shape")
         dead = CScript([OP_1, OP_NOTIF, b"\xaa" * 80, OP_ENDIF, OP_1])
@@ -196,7 +199,9 @@ class ScriptWhitelistTest(BitcoinTestFramework):
         self.log.info("65-byte pushes are not keys in P2WSH: a PowPeg layout with uncompressed slots is unknown there")
         junk65 = [b"\x04" + bytes([i + 1]) * 64 for i in range(15)]
         powpeg = CScript([OP_NOTIF, OP_1] + junk65 + [pk1, 16, OP_CHECKMULTISIG, OP_ELSE, 100, OP_CHECKSEQUENCEVERIFY, OP_DROP, OP_1, pk1, OP_1, OP_CHECKMULTISIG, OP_ENDIF])
-        self.check("PowPeg layout in P2WSH, 65-byte slots", self.p2wsh_tx(powpeg, lambda h: [b"", ecdsa(k1, h), b""]), [UNKNOWN, None, UNKNOWN])
+        # rc1's unproven-key count refuses it first, on every node: in a witness script a 65-byte multisig slot is an odd push,
+        # counted as data in full, and the datacarrier count runs before the shape check
+        self.check("PowPeg layout in P2WSH, 65-byte slots", self.p2wsh_tx(powpeg, lambda h: [b"", ecdsa(k1, h), b""]), [EXCEEDED, EXCEEDED, EXCEEDED])
 
         self.log.info("Tagged 2-of-2 leaf: the 66-byte tag is counted as datacarrier bytes")
         ka, kb = new_key(), new_key()
