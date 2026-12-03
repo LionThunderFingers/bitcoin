@@ -16,6 +16,7 @@
 #include <kernel/mempool_options.h>
 #include <key.h>
 #include <policy/policy.h>
+#include <policy/scriptshape.h>
 #include <policy/settings.h>
 #include <script/script.h>
 #include <script/script_error.h>
@@ -1562,12 +1563,18 @@ BOOST_AUTO_TEST_CASE(bpub_bytes)
         const auto& script{tx.vin[i].scriptWitness.stack.back()};
         coins.AddCoin(tx.vin[i].prevout, Coin{CTxOut{1000, GetScriptForDestination(WitnessV0ScriptHash{CScript(script.begin(), script.end())})}, 1, false}, false);
     }
+    // The field budget (policy/scriptshape.h) prices these synthetic inputs on top: their placeholder signatures,
+    // 72 bytes of 0x01, are not DER-shaped, so they prove nothing and are 6 witness bytes past the free 66, and the
+    // 1-of-8 leaves 8 keys unproven, 3 past the allowance of 5. That is 3 * 33 + 6 for it and 6 for the 1-of-3.
+    size_t budget{0};
+    for (const CTxIn& txin : tx.vin) budget += scriptshape::FieldBudgetBytes(coins.AccessCoin(txin.prevout).out.scriptPubKey, txin);
+    BOOST_CHECK_EQUAL(budget, 3U * 33U + 6U + 6U);
     BOOST_CHECK_EQUAL(DatacarrierBytes(CTransaction{tx}, coins).second, bytes);
-    BOOST_CHECK_EQUAL(CalculateExtraTxWeight(CTransaction{tx}, coins, 4), int32_t(bytes * 3));
+    BOOST_CHECK_EQUAL(CalculateExtraTxWeight(CTransaction{tx}, coins, 4), int32_t((bytes + budget) * 3));
     // -rejectbpub=0 counts none of it
     g_reject_bpub = false;
     BOOST_CHECK_EQUAL(DatacarrierBytes(CTransaction{tx}, coins).second, 0U);
-    BOOST_CHECK_EQUAL(CalculateExtraTxWeight(CTransaction{tx}, coins, 4), 0);
+    BOOST_CHECK_EQUAL(CalculateExtraTxWeight(CTransaction{tx}, coins, 4), int32_t(budget * 3));
     g_reject_bpub = true;
 
     // Other multisig, and other spends, are not BPUB

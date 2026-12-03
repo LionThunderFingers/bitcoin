@@ -37,7 +37,9 @@ class DataCarrierTest(BitcoinTestFramework):
     def set_test_params(self):
         self.num_nodes = 4
         self.extra_args = [
-            ["-acceptnonstddatacarrier=1", "-datacarrierfullcount"],
+            # Node 0 tests #422's unproven-key count. Above #422's 10 the field budget never charges a 1-of-n
+            # more than #422 does, so its verdicts here are #422's; mempool_script_whitelist.py covers the budget.
+            ["-acceptnonstddatacarrier=1", "-datacarrierfullcount", "-unprovenfieldallowance=14"],
             ["-datacarrier=0"],
             ["-datacarrier=1", f"-datacarriersize={MAX_OP_RETURN_RELAY - 1}"],
             ["-datacarrier=1", "-datacarriersize=2", "-acceptnonstddatacarrier=1", "-datacarrierfullcount"],
@@ -291,6 +293,9 @@ class DataCarrierTest(BitcoinTestFramework):
                       "with nothing to spare is unaffected by it.")
         self.test_unproven_pubkeys_transaction(node=self.nodes[3], m=2, n=3, success=True)
         self.test_unproven_pubkeys_transaction(node=self.nodes[3], m=1, n=12, success=False)
+        # At the default field allowance of 5 the budget is the stricter: a 1-of-11, which #422 charges
+        # nothing, pays for its 10 - 5 spare keys.
+        self.test_unproven_pubkeys_transaction(node=self.nodes[3], m=1, n=11, success=False)
 
         self.log.info("Testing that what is charged is charged per script, so it adds up over "
                       "the inputs of a transaction.")

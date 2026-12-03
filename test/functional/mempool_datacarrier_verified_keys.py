@@ -96,14 +96,22 @@ UNIT = 33  # an unproven compressed key is charged as 33 bytes, and the allowanc
 WITNESS_CAP = 1650  # -maxscriptsize at Knots defaults, for the whole witness stack of an input
 # The fork and RDTS are active from this height, inside the warmup, with an expiry far ahead.
 FORK_HEIGHT = 100
-# Knots policy defaults (the framework adds -corepolicy), on a chain past the fork with RDTS in force.
-NODE_ARGS = ["-corepolicy=0", f"-testactivationheight=blake2b@{FORK_HEIGHT}", "-rdtsexpiry=2000000000"]
+# Knots policy defaults (the framework adds -corepolicy), on a chain past the fork with RDTS in force. The
+# decoys are synthetic scripts (signature checks in code that never runs), not known script shapes, and
+# this test is about the verified-key recount: leave the shape check out of it.
+NODE_ARGS = ["-corepolicy=0", "-rejectunknownscripts=0", f"-testactivationheight=blake2b@{FORK_HEIGHT}", "-rdtsexpiry=2000000000"]
 WARMUP_BLOCKS = 310
 
 
 def charge_for(unproven_keys):
     """Charge for unverified 33 byte keys."""
     return max(0, unproven_keys - 10) * UNIT
+
+
+def field_budget(keys, sigs, key_size=UNIT):
+    """The field budget's charge for one input of `keys` keys and `sigs` signatures at the default allowance of 5:
+    keys no signature proves, past 5 plus one per signature beyond the first, at the keys' size."""
+    return max(0, keys - sigs - (5 + sigs - 1)) * key_size
 
 
 class VerifiedKeyCreditTest(BitcoinTestFramework):
@@ -507,7 +515,12 @@ class VerifiedKeyCreditTest(BitcoinTestFramework):
         recounted and keeps the static count unchanged: every threshold the redeem script names is
         credited, in every branch, and an uncompressed key counts as a compressed one. These spends are
         charged exactly what the base #422 count charges, so the verified-key change is no regression for
-        legacy P2SH. Each row below asserts that base charge.
+        legacy P2SH.
+
+        The field budget (policy/scriptshape.h) applies to legacy P2SH as well, from the scriptSig, and
+        an input is charged the larger of the two. It leaves at most 5 keys plus one per signature beyond
+        the first unproven, and prices an uncompressed key at its 65 bytes, so it is the stricter one for
+        these spends. Each row below asserts max(base charge, field budget).
 
         The legacy P2SH rows follow jasonsopko's honest_1of7.py.
         """
@@ -516,29 +529,29 @@ class VerifiedKeyCreditTest(BitcoinTestFramework):
         # credits the single threshold and counts each key as compressed, charging nothing; a non-witness
         # input is not recounted, so the six unsigned keys cost nothing either.
         what = "legacy P2SH 1-of-7, uncompressed keys"
-        self.assert_charge(self.spend_many([self.multisig_p2sh_spec(1, uncompressed())]), 0, f"{what}, one input")
+        self.assert_charge(self.spend_many([self.multisig_p2sh_spec(1, uncompressed())]), field_budget(7, 1, 65), f"{what}, one input")
         tx = self.spend_many([self.multisig_p2sh_spec(1, uncompressed()) for _ in range(2)])
-        self.assert_charge(tx, 0, f"{what}, two inputs")
+        self.assert_charge(tx, 2 * field_budget(7, 1, 65), f"{what}, two inputs")
         self.assert_accepted_without_fullcount(tx, f"{what}, two inputs")
         # The same with compressed keys (241 bytes), also free under the static count.
         compressed = lambda: [self.newkey() for _ in range(7)]
         what = "legacy P2SH 1-of-7, compressed keys"
-        self.assert_charge(self.spend_many([self.multisig_p2sh_spec(1, compressed())]), 0, f"{what}, one input")
-        self.assert_charge(self.spend_many([self.multisig_p2sh_spec(1, compressed()) for _ in range(2)]), 0, f"{what}, two inputs")
+        self.assert_charge(self.spend_many([self.multisig_p2sh_spec(1, compressed())]), field_budget(7, 1), f"{what}, one input")
+        self.assert_charge(self.spend_many([self.multisig_p2sh_spec(1, compressed()) for _ in range(2)]), 2 * field_budget(7, 1), f"{what}, two inputs")
 
         # Two branches of seven compressed keys (488 bytes), spent through one branch. The static count
         # credits both thresholds, which is 66 for 1-of-7 and 0 for 2-of-7, the same the base charges.
         # The branch not taken never signs, but a non-witness input is not recounted, so there is no
         # extra charge for its unsigned keys and nothing above the base.
         for branch in ('IF', 'ELSE'):
-            self.assert_charge(self.spend_many([self.two_branch_p2sh_spec(1, 7, branch)]), 66,
+            self.assert_charge(self.spend_many([self.two_branch_p2sh_spec(1, 7, branch)]), max(66, field_budget(14, 1)),
                                f"legacy P2SH IF 1-of-7 ELSE CSV 1-of-7, {branch} branch")
         for branch in ('IF', 'ELSE'):
-            self.assert_charge(self.spend_many([self.two_branch_p2sh_spec(2, 7, branch)]), 0,
+            self.assert_charge(self.spend_many([self.two_branch_p2sh_spec(2, 7, branch)]), field_budget(14, 2),
                                f"legacy P2SH IF 2-of-7 ELSE CSV 2-of-7, {branch} branch")
-        self.assert_charge(self.spend_many([self.two_branch_p2sh_spec(2, 7, branch) for branch in ('IF', 'ELSE')]), 0,
+        self.assert_charge(self.spend_many([self.two_branch_p2sh_spec(2, 7, branch) for branch in ('IF', 'ELSE')]), 2 * field_budget(14, 2),
                            "legacy P2SH IF 2-of-7 ELSE CSV 2-of-7, two inputs")
-        # 2-of-3 either way (216 bytes), a small vault, also free.
+        # 2-of-3 either way (216 bytes), a small vault, free under both.
         for branch in ('IF', 'ELSE'):
             self.assert_charge(self.spend_many([self.two_branch_p2sh_spec(2, 3, branch)]), 0,
                                f"legacy P2SH IF 2-of-3 ELSE CSV 2-of-3, {branch} branch")

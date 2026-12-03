@@ -12,6 +12,7 @@
 #include <core_io.h>
 #include <key.h>
 #include <policy/policy.h>
+#include <policy/scriptshape.h>
 #include <rpc/util.h>
 #include <script/script.h>
 #include <script/script_error.h>
@@ -2341,23 +2342,29 @@ BOOST_AUTO_TEST_CASE(script_DatacarrierBytes_tx_verified_keys)
     }};
     VerifiedKeys one{KeysUpTo(1)};
     const std::vector<VerifiedKeys> verified_both{one, one};
+    // The field budget (policy/scriptshape.h) charges an input the larger of its count and this one. The decoy is not
+    // a known shape, so the budget charges it nothing. The honest input's placeholder signature, 72 bytes of 0x01, is
+    // not DER-shaped, so to the budget it is a witness item and not a signature: 72 - 66 = 6 bytes past the free 66.
+    const size_t honest_budget{scriptshape::FieldBudgetBytes(p2wsh, make_tx({&honest_witness}).vin[0])};
+    BOOST_CHECK_EQUAL(honest_budget, 6U);
+    BOOST_CHECK_EQUAL(scriptshape::FieldBudgetBytes(p2wsh, make_tx({&decoy_witness}).vin[0]), 0U);
 
     // The decoy sits in input 1 only. The set of input 1 is the one that is consulted for it, and the
     // honest input 0 with its own set adds nothing.
     {
         const CTransaction tx{make_tx({&honest_witness, &decoy_witness})};
-        BOOST_CHECK_EQUAL(0U, DatacarrierBytes(tx, view).first);
-        BOOST_CHECK_EQUAL(132U, DatacarrierBytes(tx, view, &verified_both).first);
+        BOOST_CHECK_EQUAL(honest_budget, DatacarrierBytes(tx, view).first);
+        BOOST_CHECK_EQUAL(132U + honest_budget, DatacarrierBytes(tx, view, &verified_both).first);
         // Sets crossed over the inputs: input 1 verified all of its keys, input 0 verified none of its own.
         const std::vector<VerifiedKeys> crossed{VerifiedKeys{}, KeysUpTo(15)};
-        BOOST_CHECK_EQUAL(0U, DatacarrierBytes(tx, view, &crossed).first);
+        BOOST_CHECK_EQUAL(honest_budget, DatacarrierBytes(tx, view, &crossed).first);
         const std::vector<VerifiedKeys> only_first_input{KeysUpTo(15), VerifiedKeys{}};
-        BOOST_CHECK_EQUAL(165U, DatacarrierBytes(tx, view, &only_first_input).first);
+        BOOST_CHECK_EQUAL(165U + honest_budget, DatacarrierBytes(tx, view, &only_first_input).first);
     }
     // And in input 0 only, with the honest one after it.
     {
         const CTransaction tx{make_tx({&decoy_witness, &honest_witness})};
-        BOOST_CHECK_EQUAL(132U, DatacarrierBytes(tx, view, &verified_both).first);
+        BOOST_CHECK_EQUAL(132U + honest_budget, DatacarrierBytes(tx, view, &verified_both).first);
     }
     // Two decoys add up.
     {
@@ -2374,7 +2381,7 @@ BOOST_AUTO_TEST_CASE(script_DatacarrierBytes_tx_verified_keys)
         BOOST_CHECK(DatacarrierBytes(tx, view, &too_short) == DatacarrierBytes(tx, view));
         const std::vector<VerifiedKeys> too_long{one, one, one};
         BOOST_CHECK(DatacarrierBytes(tx, view, &too_long) == DatacarrierBytes(tx, view));
-        BOOST_CHECK_EQUAL(0U, DatacarrierBytes(tx, view, &empty).first);
+        BOOST_CHECK_EQUAL(honest_budget, DatacarrierBytes(tx, view, &empty).first);
     }
 
     // The cached recount (fill the cache from the static count, then recount reusing it) equals the
