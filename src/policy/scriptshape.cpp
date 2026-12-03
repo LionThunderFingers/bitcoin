@@ -460,6 +460,9 @@ struct Match {
     std::string shape;      //!< empty when unknown
     size_t data{0};         //!< template data pushes, counted whole
     bool exempt{false};     //!< federation layouts and anchors: no field budget
+    //! Where `anyone-after-checks` is in the script: all of it, the branch an IF takes when its selector is true or the
+    //! one it takes when false (a script that is one IF or NOTIF with a known shape on each side), or nested deeper.
+    enum class Anyone { NONE, WHOLE, IF_TRUE, IF_FALSE, DEEP } anyone{Anyone::NONE};
 };
 
 Match Classify(const Ops& ops, Kind kind, int depth);
@@ -498,6 +501,14 @@ Match MatchBranches(const Ops& ops, Kind kind, int depth)
     Match m;
     m.shape = "branches(" + ma.shape + "," + mb.shape + ")";
     m.data = ma.data + mb.data;
+    using Anyone = Match::Anyone;
+    if (ma.anyone == Anyone::WHOLE && mb.anyone == Anyone::NONE) {
+        m.anyone = Anyone::IF_TRUE;
+    } else if (mb.anyone == Anyone::WHOLE && ma.anyone == Anyone::NONE) {
+        m.anyone = Anyone::IF_FALSE;
+    } else if (ma.anyone != Anyone::NONE || mb.anyone != Anyone::NONE) {
+        m.anyone = Anyone::DEEP;
+    }
     return m;
 }
 
@@ -526,6 +537,7 @@ Match Classify(const Ops& ops, Kind kind, int depth)
     }
     if (std::string s = MatchChecksAroundMiniscript(ops, kind); !s.empty()) {
         m.shape = s;
+        if (s == "anyone-after-checks") m.anyone = Match::Anyone::WHOLE;
         return m;
     }
     if (kind == Kind::P2SH && MatchLegacyMultisig(ops, 0, ops.size(), kind)) {
@@ -553,6 +565,36 @@ Match Classify(const Ops& ops, Kind kind, int depth)
         }
     }
     return MatchBranches(ops, kind, depth);
+}
+
+//! OP_IF's test of a stack item: not empty, not all zero bytes and not negative zero.
+bool CastToBool(const std::vector<unsigned char>& item)
+{
+    for (size_t i{0}; i < item.size(); ++i) {
+        if (item[i] != 0) return !(i == item.size() - 1 && item[i] == 0x80);
+    }
+    return false;
+}
+
+/**
+ * Whether the spend takes the anyone-can-spend branch of the script. A script that is one IF or NOTIF reads its
+ * selector from the top of the stack, the last witness item, so the selector says which side runs. Where the branch is
+ * nested deeper or the selector is missing, it is taken to run.
+ */
+bool TakesAnyoneBranch(Match::Anyone where, const Ops& ops, const std::vector<std::vector<unsigned char>>& items)
+{
+    switch (where) {
+    case Match::Anyone::NONE: return false;
+    case Match::Anyone::WHOLE:
+    case Match::Anyone::DEEP: return true;
+    case Match::Anyone::IF_TRUE:
+    case Match::Anyone::IF_FALSE: {
+        if (items.empty()) return true;
+        const bool selected{CastToBool(items.back()) == (ops[0].op == OP_IF)};
+        return selected == (where == Match::Anyone::IF_TRUE);
+    }
+    }
+    return true;
 }
 
 } // namespace
@@ -638,8 +680,9 @@ Analysis Analyze(const CScript& script, Kind kind, const std::vector<std::vector
         // the DATA push is counted below, not as a field; the keys are the fields
         a.fields = std::min(a.fields, m.shape == "tagged-2of2" ? size_t{2} : size_t{1});
     }
-    if (m.shape == "anyone-after-checks") {
-        // nothing to prove; the witness carries at most the preimage
+    if (TakesAnyoneBranch(m.anyone, ops, items)) {
+        // nothing to prove; the witness carries at most the preimage. As one branch of a script this holds the items
+        // of a spend that takes that branch: the other branch has its own items, a signature among them.
         for (const auto& item : items) {
             if (item.size() > 32) a.known = false;
         }

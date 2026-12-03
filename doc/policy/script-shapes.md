@@ -33,7 +33,9 @@ A revealed script is known when it is one of:
   OP_EQUALVERIFY` guard), trailing timelocks and one trailing hash check (`OP_EQUAL` for the last).
   Each hash is a field, so a chain of them pays for the preimages past the free witness bytes. A
   bare `OP_1` behind such checks is anyone-can-spend once they pass, and its witness may hold no
-  item over 32 bytes. This
+  item over 32 bytes, also as one branch of a script (`OP_IF <checks> OP_1 OP_ELSE <key> OP_CHECKSIG
+  OP_ENDIF`) when the spend takes that branch, as the selector says; the other branch is spent with
+  its own items, a signature among them. This
   covers the timelock-first and hash-first scripts of Ark, Core DAO, JoinMarket, Boltz claims and
   batch consolidations without naming them.
 - **Legacy multisig**: `m <key>... n OP_CHECKMULTISIG` with 33- or 65-byte keys, in P2SH only.

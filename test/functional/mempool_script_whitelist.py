@@ -8,6 +8,8 @@ Node 0 runs the Knots defaults, node 1 has the shape check off (and logs what it
 field allowance raised past #422's 10. There the bpub reveal passes the budget, but #422's unproven-key count still
 refuses it: an input is charged the stricter of the two.
 """
+from hashlib import sha256
+
 from test_framework.key import ECKey, compute_xonly_pubkey, sign_schnorr
 from test_framework.messages import COutPoint, CTransaction, CTxIn, CTxInWitness, CTxOut
 from test_framework.script import (
@@ -30,6 +32,7 @@ from test_framework.script import (
     OP_IF,
     OP_IFDUP,
     OP_NOTIF,
+    OP_SHA256,
     OP_SIZE,
     SIGHASH_ALL,
     SIGHASH_DEFAULT,
@@ -213,6 +216,17 @@ class ScriptWhitelistTest(BitcoinTestFramework):
         # rc1's unproven-key count refuses it first, on every node: in a witness script a 65-byte multisig slot is an odd push,
         # counted as data in full, and the datacarrier count runs before the shape check
         self.check("PowPeg layout in P2WSH, 65-byte slots", self.p2wsh_tx(powpeg, lambda h: [b"", ecdsa(k1, h), b""]), [EXCEEDED, EXCEEDED, EXCEEDED])
+
+        self.log.info("IF <hash check> 1 ELSE <key> CHECKSIG: the key branch is spent with a signature, the hash branch holds at most a 32-byte preimage")
+        secret32 = b"S" * 32
+        key_or_hash = CScript([OP_IF, OP_SHA256, sha256(secret32).digest(), OP_EQUALVERIFY, OP_1, OP_ELSE, pk1, OP_CHECKSIG, OP_ENDIF])
+        self.check("key branch", self.p2wsh_tx(key_or_hash, lambda h: [ecdsa(k1, h), b""]), [None, None, None])
+        self.check("key branch, two inputs", self.p2wsh_tx(key_or_hash, lambda h: [ecdsa(k1, h), b""], n=2), [None, None, None])
+        self.check("hash branch, 32-byte preimage", self.p2wsh_tx(key_or_hash, lambda h: [secret32, b""]), [None, None, None])
+        secret40 = b"T" * 40
+        key_or_hash40 = CScript([OP_IF, OP_SHA256, sha256(secret40).digest(), OP_EQUALVERIFY, OP_1, OP_ELSE, pk1, OP_CHECKSIG, OP_ENDIF])
+        self.check("hash branch, 40-byte preimage", self.p2wsh_tx(key_or_hash40, lambda h: [secret40, b""]), [UNKNOWN, None, UNKNOWN])
+        self.check("the same script, key branch", self.p2wsh_tx(key_or_hash40, lambda h: [ecdsa(k1, h), b""]), [None, None, None])
 
         self.log.info("Tagged 2-of-2 leaf: the 66-byte tag is counted as datacarrier bytes")
         ka, kb = new_key(), new_key()

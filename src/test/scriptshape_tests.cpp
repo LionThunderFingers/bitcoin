@@ -37,6 +37,13 @@ Item Hash32(unsigned char i) { return Item(32, i); }
 //! A DER-shaped ECDSA signature with a sighash byte, 71 bytes.
 Item Der() { Item s(71, 0x11); s[0] = 0x30; s[1] = 68; s[2] = 0x02; return s; }
 Item Schnorr() { return Item(64, 0x22); }
+//! A DER-shaped item of n bytes (9 to 73): the form of a signature, whatever it holds.
+Item DerShaped(size_t n)
+{
+    Item item(n, 0x33);
+    item[0] = 0x30; item[1] = n - 3; item[2] = 0x02;
+    return item;
+}
 
 Kind KindOf(const std::string& k)
 {
@@ -464,6 +471,49 @@ BOOST_AUTO_TEST_CASE(unknown_shapes_are_charged)
     // 8 * 73 + 66 = 650 witness bytes, 584 past the free 66; 15 of the 16 fields unproven at 33 bytes on average, 495;
     // and 1 script byte past the free 32. Counting each push of k0 would have proven 9 signatures and charged 1.
     BOOST_CHECK_EQUAL(a.data_bytes, 584U + 495U + 1U);
+
+    // Anyone-can-spend behind a hash check holds at most the preimage, as one branch of a script too, when the spend
+    // takes that branch. The selector, the last item, says which that is: the other branch is spent with a signature,
+    // which is larger than a preimage may be.
+    CScript open_branch;
+    open_branch << OP_IF << OP_SHA256 << Hash32(3) << OP_EQUALVERIFY << OP_1 << OP_ELSE << Key33(4) << OP_CHECKSIG << OP_ENDIF;
+    a = Analyze(open_branch, Kind::P2WSH, {Item(32, 0x31), Item{1}}, 5);
+    BOOST_CHECK(a.known);
+    BOOST_CHECK_EQUAL(a.shape, "branches(anyone-after-checks,miniscript)");
+    a = Analyze(open_branch, Kind::P2WSH, {Item(40, 0x31), Item{1}}, 5);
+    BOOST_CHECK(!a.known);
+    // the key branch, with a signature of any size: 71 to 73 bytes with the sighash byte
+    for (const size_t n : {71, 72, 73}) {
+        a = Analyze(open_branch, Kind::P2WSH, {DerShaped(n), Item{}}, 5);
+        BOOST_CHECK(a.known);
+        BOOST_CHECK_EQUAL(a.data_bytes, 0U);
+    }
+    // a selector that is not minimal, or zero by another encoding, still picks the branch OP_IF would
+    BOOST_CHECK(!Analyze(open_branch, Kind::P2WSH, {Item(40, 0x31), Item{1, 0}}, 5).known);
+    BOOST_CHECK(Analyze(open_branch, Kind::P2WSH, {Der(), Item{0}}, 5).known);
+    BOOST_CHECK(Analyze(open_branch, Kind::P2WSH, {Der(), Item{0x80}}, 5).known);
+    // no selector at all: nothing says the other branch runs
+    BOOST_CHECK(!Analyze(open_branch, Kind::P2WSH, {Item(40, 0x31)}, 5).known);
+    // OP_NOTIF takes its first branch on an empty selector
+    CScript open_notif;
+    open_notif << OP_NOTIF << Key33(4) << OP_CHECKSIG << OP_ELSE << OP_SHA256 << Hash32(3) << OP_EQUALVERIFY << OP_1 << OP_ENDIF;
+    BOOST_CHECK(Analyze(open_notif, Kind::P2WSH, {Der(), Item{}}, 5).known);
+    BOOST_CHECK(Analyze(open_notif, Kind::P2WSH, {Item(32, 0x31), Item{1}}, 5).known);
+    BOOST_CHECK(!Analyze(open_notif, Kind::P2WSH, {Item(40, 0x31), Item{1}}, 5).known);
+    // tapscript: a 64-byte Schnorr signature on the key branch
+    CScript open_tap;
+    open_tap << OP_IF << OP_SHA256 << Hash32(3) << OP_EQUALVERIFY << OP_1 << OP_ELSE << Key32(4) << OP_CHECKSIG << OP_ENDIF;
+    BOOST_CHECK(Analyze(open_tap, Kind::TAPSCRIPT, {Schnorr(), Item{}}, 5).known);
+    BOOST_CHECK(Analyze(open_tap, Kind::TAPSCRIPT, {Item(32, 0x31), Item{1}}, 5).known);
+    BOOST_CHECK(!Analyze(open_tap, Kind::TAPSCRIPT, {Item(40, 0x31), Item{1}}, 5).known);
+    // Nested deeper, the selector that matters is not the last item, and the limit applies whichever branch is taken.
+    CScript nested;
+    nested << OP_IF << OP_IF << OP_SHA256 << Hash32(3) << OP_EQUALVERIFY << OP_1 << OP_ELSE << Key33(4) << OP_CHECKSIG << OP_ENDIF
+           << OP_ELSE << Key33(5) << OP_CHECKSIG << OP_ENDIF;
+    a = Analyze(nested, Kind::P2WSH, {Der(), Item{}, Item{1}}, 5);
+    BOOST_CHECK(a.shape.find("anyone-after-checks") != std::string::npos);
+    BOOST_CHECK(!a.known);
+    BOOST_CHECK(Analyze(nested, Kind::P2WSH, {Item(32, 0x31), Item{1}, Item{1}}, 5).known);
 
     // A known shape keeps its allowance and its item proofs: or_d(pk, and_v(v:pkh, older)) recovery spend.
     CScript liana;
