@@ -172,7 +172,7 @@ BOOST_AUTO_TEST_CASE(spam_shapes_unknown)
     for (int i = 0; i < 13; ++i) fallback << OP_CHECKSIG;
     fallback << OP_ENDIF;
     Items items(13, Item(65, 0xaa));
-    items.push_back(Item{});
+    items.emplace_back();
     items.push_back(Der());
     Analysis a{Analyze(fallback, Kind::P2WSH, items, 5)};
     BOOST_CHECK(!a.known);
@@ -338,7 +338,7 @@ BOOST_AUTO_TEST_CASE(branches_and_federations)
     powpeg << OP_4 << OP_CHECKMULTISIG << OP_ENDIF;
     Items fed{Item{}};
     for (int i = 0; i < 5; ++i) fed.push_back(Der());
-    fed.push_back(Item{});
+    fed.emplace_back();
     a = Analyze(powpeg, Kind::P2WSH, fed, 5);
     BOOST_CHECK_EQUAL(a.shape, "powpeg");
     BOOST_CHECK_EQUAL(a.fields, 13U);
@@ -476,7 +476,7 @@ BOOST_AUTO_TEST_CASE(items_typed_by_kind_and_signature_capacity)
     for (int i = 0; i < 17; ++i) chain << OP_HASH160 << Hash20(i + 1) << OP_EQUALVERIFY;
     chain << Key33(1) << OP_CHECKSIG;
     Items pre64{Der()};
-    for (int i = 0; i < 17; ++i) pre64.push_back(Item(64, 0x33));
+    for (int i = 0; i < 17; ++i) pre64.emplace_back(64, 0x33);
     Analysis a{Analyze(chain, Kind::P2WSH, pre64, 5)};
     BOOST_CHECK(a.known);
     BOOST_CHECK(a.items_typed);
@@ -489,7 +489,7 @@ BOOST_AUTO_TEST_CASE(items_typed_by_kind_and_signature_capacity)
     for (int i = 0; i < 17; ++i) tchain << OP_HASH160 << Hash20(i + 1) << OP_EQUALVERIFY;
     tchain << Key32(1) << OP_CHECKSIG;
     Items pre64t{Schnorr()};
-    for (int i = 0; i < 17; ++i) pre64t.push_back(Item(64, 0x33));
+    for (int i = 0; i < 17; ++i) pre64t.emplace_back(64, 0x33);
     a = Analyze(tchain, Kind::TAPSCRIPT, pre64t, 5);
     BOOST_CHECK(a.known);
     BOOST_CHECK(a.items_typed);
