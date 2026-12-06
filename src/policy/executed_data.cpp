@@ -1182,8 +1182,15 @@ struct ScriptOp {
     size_t begin;
     size_t end;
     opcodetype opcode;
-    valtype data;
+    //! Length of the data a push carries, 0 for any other opcode and for OP_0. The data is the last bytes of the op.
+    size_t data_size;
 };
+
+//! The bytes of the push an op carries.
+valtype PushData(const std::vector<unsigned char>& script, const ScriptOp& op)
+{
+    return valtype(script.begin() + static_cast<std::ptrdiff_t>(op.end - op.data_size), script.begin() + static_cast<std::ptrdiff_t>(op.end));
+}
 
 bool InRanges(const std::vector<std::pair<size_t, size_t>>& ranges, size_t offset)
 {
@@ -1199,7 +1206,7 @@ bool IsUntakenPkh(const std::vector<ScriptOp>& ops, size_t i, const std::vector<
     if (ops[i].opcode != OP_DUP || ops[i + 1].opcode != OP_HASH160 || ops[i + 3].opcode != OP_EQUALVERIFY) return false;
     if (ops[i + 4].opcode != OP_CHECKSIG && ops[i + 4].opcode != OP_CHECKSIGVERIFY) return false;
     // A direct push of 20 bytes, not a longer push form that happens to hold 20.
-    if (ops[i + 2].opcode != 20 || ops[i + 2].data.size() != 20) return false;
+    if (ops[i + 2].opcode != 20 || ops[i + 2].data_size != 20) return false;
     for (size_t k = i; k < i + 5; ++k) {
         if (std::binary_search(executed.begin(), executed.end(), static_cast<uint32_t>(ops[k].begin)) || counted(k)) return false;
     }
@@ -1294,23 +1301,56 @@ ExecutedDataCharge ExecutedDataBytes(const CTxIn& txin, const CScript& spent_scr
         // The redeemScript of a nested witness program is a push of the program, which belongs to the witness.
         if (run.kind == ScriptRunKind::REDEEMSCRIPT && script.IsWitnessProgram(v, prog)) continue;
 
+        // A script that ran from its first op to its last has no code that never ran, and nothing to look at here.
+        if (std::is_sorted(run.executed.begin(), run.executed.end())) {
+            bool all_ran{true};
+            size_t e{0};
+            for (CScript::const_iterator it{script.begin()}; it < script.end() && all_ran;) {
+                const size_t begin{static_cast<size_t>(it - script.begin())};
+                opcodetype opcode;
+                if (!script.GetOp(it, opcode)) {
+                    all_ran = false;
+                    break;
+                }
+                while (e < run.executed.size() && run.executed[e] < begin) ++e;
+                all_ran = e < run.executed.size() && run.executed[e] == begin;
+            }
+            if (all_ran) continue;
+        }
+
         std::vector<ScriptOp> ops;
         {
             CScript::const_iterator it{script.begin()};
             while (it < script.end()) {
                 ScriptOp op;
                 op.begin = static_cast<size_t>(it - script.begin());
-                if (!script.GetOp(it, op.opcode, op.data)) {
+                if (!script.GetOp(it, op.opcode)) {
                     // Cannot happen for a script that ran, since the interpreter reads all of it.
                     op.end = script.size();
                     op.opcode = OP_INVALIDOPCODE;
-                    ops.push_back(std::move(op));
+                    op.data_size = 0;
+                    ops.push_back(op);
                     break;
                 }
                 op.end = static_cast<size_t>(it - script.begin());
-                ops.push_back(std::move(op));
+                // GetOp has checked the push: its opcode and length prefix are the first bytes of the op.
+                if (op.opcode > OP_PUSHDATA4) {
+                    op.data_size = 0;
+                } else {
+                    const size_t prefix{op.opcode < OP_PUSHDATA1 ? 1U : op.opcode == OP_PUSHDATA1 ? 2U : op.opcode == OP_PUSHDATA2 ? 3U : 5U};
+                    op.data_size = op.end - op.begin - prefix;
+                }
+                ops.push_back(op);
             }
         }
+        // Ops come in ascending order and so do the offsets that executed, so a sweep finds the ones that did not.
+        const bool executed_sorted{std::is_sorted(run.executed.begin(), run.executed.end())};
+        size_t next_executed{0};
+        auto executed = [&](size_t begin) {
+            if (!executed_sorted) return std::binary_search(run.executed.begin(), run.executed.end(), static_cast<uint32_t>(begin));
+            while (next_executed < run.executed.size() && run.executed[next_executed] < begin) ++next_executed;
+            return next_executed < run.executed.size() && run.executed[next_executed] == begin;
+        };
         // A constant that waits for a hash opcode further on is as typed as one that follows it: branches merge
         // before the comparison, and a script may push all its hashes first. Only a script that hashes at all can
         // hold such a constant.
@@ -1323,7 +1363,7 @@ ExecutedDataCharge ExecutedDataBytes(const CTxIn& txin, const CScript& spent_scr
         std::vector<bool> pkh_free(ops.size(), false);
         for (size_t i = 0; i < ops.size(); ++i) {
             const ScriptOp& op{ops[i]};
-            if (std::binary_search(run.executed.begin(), run.executed.end(), static_cast<uint32_t>(op.begin))) continue;
+            if (executed(op.begin)) continue;
             if (pkh_free[i]) continue;
             const bool broken{op.opcode == OP_INVALIDOPCODE};
             const uint64_t bytes{op.end - op.begin};
@@ -1351,7 +1391,7 @@ ExecutedDataCharge ExecutedDataBytes(const CTxIn& txin, const CScript& spent_scr
                 total += bytes;
                 continue;
             }
-            if (!broken && (op.opcode > OP_PUSHDATA4 || op.data.empty())) {
+            if (!broken && (op.opcode > OP_PUSHDATA4 || op.data_size == 0)) {
                 // Not a push, or an empty one. The opcodes of a branch that never ran are not free: a run of them
                 // names a byte each. Flow control is structure, not payload. An honest branch fits the allowance.
                 const bool flow{op.opcode == OP_IF || op.opcode == OP_NOTIF || op.opcode == OP_ELSE || op.opcode == OP_ENDIF};
@@ -1371,10 +1411,10 @@ ExecutedDataCharge ExecutedDataBytes(const CTxIn& txin, const CScript& spent_scr
                 size_t j{i + 1};
                 while (j < ops.size() && IsStackNeutralNop(ops[j].opcode)) ++j;
                 const opcodetype next{j < ops.size() ? ops[j].opcode : OP_INVALIDOPCODE};
-                const size_t n{op.data.size()};
+                const size_t n{op.data_size};
                 if (n == 33 || n == 65 || (n == 32 && (next == OP_CHECKSIG || next == OP_CHECKSIGVERIFY || next == OP_CHECKSIGADD))) {
                     data = false; // a key: the unproven-key budget owns it
-                } else if (IsFreeNumber(op.data) && number_bytes_left >= n) {
+                } else if (n <= 5 && IsFreeNumber(PushData(run.script, op)) && number_bytes_left >= n) {
                     // A minimal number of up to 5 bytes carries almost its length in free-form payload, so the
                     // untaken ones are free only up to a small budget, like the executed small values.
                     number_bytes_left -= static_cast<uint32_t>(n);
