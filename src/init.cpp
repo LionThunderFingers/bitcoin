@@ -1396,9 +1396,7 @@ static void SyncCoinsTipAfterChainSync(const NodeContext& node)
     }
 
     LogDebug(BCLog::COINDB, "Finished syncing to tip, syncing chainstate to disk\n");
-    // Persist block/undo data and the block index before the coins database.
-    // An interrupted coins batch needs those entries to replay during recovery.
-    node.chainman->ActiveChainstate().ForceFlushStateToDisk();
+    node.chainman->ActiveChainstate().CoinsTip().Sync();
 }
 
 bool AppInitInterfaces(NodeContext& node)
