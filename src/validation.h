@@ -468,8 +468,7 @@ enum class FlushStateMode {
     NONE,
     IF_NEEDED,
     PERIODIC,
-    ALWAYS,
-    FORCE_SYNC, //!< Write block data, index and coins while retaining the coins cache.
+    ALWAYS
 };
 
 /**
