@@ -26,15 +26,15 @@ get_directory_property(precious_variables CACHE_VARIABLES)
 #=============================
 # Project / Package metadata
 #=============================
-set(CLIENT_NAME "Bitcoin-nq")
+set(CLIENT_NAME "Bitcoin NQ")
 set(CLIENT_VERSION_MAJOR 29)
 set(CLIENT_VERSION_MINOR 5)
-set(CLIENT_VERSION_BUILD 2)
+set(CLIENT_VERSION_BUILD 3)
 set(CLIENT_VERSION_RC 0)
 set(CLIENT_VERSION_IS_RELEASE "true")
 set(COPYRIGHT_YEAR "2026")
 
-set(CLIENT_VERSION_SUFFIX ".nq20261210")
+set(CLIENT_VERSION_SUFFIX ".bnq20261220")
 
 # During the enabling of the CXX and CXXOBJ languages, we modify
 # CMake's compiler/linker invocation strings by appending the content
