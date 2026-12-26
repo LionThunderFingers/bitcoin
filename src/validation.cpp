@@ -461,6 +461,13 @@ void Chainstate::MaybeUpdateMempoolForReorg(
 * signature and script validity results will be reused if we validate this
 * transaction again during block validation.
 * */
+/** The details of a txn-datacarrier-exceeded refusal: the bytes counted, the limit, and how many of them came
+ *  from taproot control blocks, so a spender can tell a deep script path from an oversized OP_RETURN. */
+static std::string DatacarrierExceededDetails(const CTransaction& tx, const CCoinsViewCache& view, size_t counted, size_t limit)
+{
+    return strprintf("%d > %d, %d from taproot control blocks", counted, limit, TaprootControlBytes(tx, view));
+}
+
 static bool CheckInputsFromMempoolAndCache(const CTransaction& tx, TxValidationState& state,
                 const CCoinsViewCache& view, const CTxMemPool& pool,
                 unsigned int flags, PrecomputedTransactionData& txdata, CCoinsViewCache& coins_tip,
@@ -1083,7 +1090,8 @@ bool MemPoolAccept::PreChecks(ATMPArgs& args, Workspace& ws)
             return state.Invalid(TxValidationResult::TX_NOT_STANDARD, "txn-datacarrier-nonstandard");
         }
         if (m_pool.m_opts.datacarrier_fullcount && (!ignore_rejects.count("txn-datacarrier-exceeded")) && dcb.first + dcb.second > m_pool.m_opts.max_datacarrier_bytes.value_or(0)) {
-            return state.Invalid(TxValidationResult::TX_NOT_STANDARD, "txn-datacarrier-exceeded");
+            return state.Invalid(TxValidationResult::TX_NOT_STANDARD, "txn-datacarrier-exceeded",
+                                 DatacarrierExceededDetails(tx, m_view, dcb.first + dcb.second, m_pool.m_opts.max_datacarrier_bytes.value_or(0)));
         }
     }
 
@@ -1595,7 +1603,8 @@ bool MemPoolAccept::PolicyScriptChecks(const ATMPArgs& args, Workspace& ws)
     if (recount && ws.m_verified_keys.size() == tx.vin.size()) {
         const auto dcb = DatacarrierBytes(tx, m_view, &ws.m_verified_keys, &ws.m_carrier_cache);
         if (dcb.first + dcb.second > m_pool.m_opts.max_datacarrier_bytes.value_or(0)) {
-            return state.Invalid(TxValidationResult::TX_NOT_STANDARD, "txn-datacarrier-exceeded");
+            return state.Invalid(TxValidationResult::TX_NOT_STANDARD, "txn-datacarrier-exceeded",
+                                 DatacarrierExceededDetails(tx, m_view, dcb.first + dcb.second, m_pool.m_opts.max_datacarrier_bytes.value_or(0)));
         }
     }
 

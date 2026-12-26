@@ -108,7 +108,7 @@ class MempoolTaprootControlBlockTest(BitcoinTestFramework):
         tx.wit.vtxinwit[0].scriptWitness.stack = witness_stack_fn(tx, [CTxOut(FUNDING, spk)])
         return tx
 
-    def check(self, tx, accepted, reason=None):
+    def check(self, tx, accepted, reason=None, details=None):
         res = self.nodes[0].testmempoolaccept([tx.serialize().hex()])[0]
         if accepted:
             assert res["allowed"], f"expected accepted, got {res}"
@@ -116,6 +116,8 @@ class MempoolTaprootControlBlockTest(BitcoinTestFramework):
             assert not res["allowed"], "expected refused, got accepted"
             if reason is not None:
                 assert_equal(res["reject-reason"], reason)
+            if details is not None:
+                assert_equal(res["reject-details"], f"{reason}, {details}")
 
     def restart(self, *args):
         self.restart_node(0, DEFAULTS + list(args))
@@ -150,7 +152,7 @@ class MempoolTaprootControlBlockTest(BitcoinTestFramework):
         two_5_5 = self.script_spend([(depth_out[5], depth_pt[5]), (out5b, pt5b)])
         two_5_3 = self.script_spend([(depth_out[5], depth_pt[5]), (out3b, pt3b)])
         three_4 = self.script_spend(list(zip(four_outs, four_pts)))
-        op_return = CTxOut(0, CScript([OP_RETURN, bytes(20)]))  # 23 byte script, counted in full
+        op_return = CTxOut(0, CScript([OP_RETURN, bytes(20)]))  # 22 byte script, counted in full
         depth4_opreturn = self.script_spend([(depth_out[4], depth_pt[4])])
         depth4_opreturn.vout.append(op_return)
         depth5_opreturn = self.script_spend([(depth_out[5], depth_pt[5])])
@@ -179,14 +181,17 @@ class MempoolTaprootControlBlockTest(BitcoinTestFramework):
         self.log.info("defaults: depth 0..3 free, 4 and 5 charged 32 and 64 under the 83 byte limit, 6 and 7 refused")
         accepts([], range(6), (6, 7))
 
+        self.log.info("the refusal says how many of the bytes came from control blocks")
+        self.check(spend[7], False, EXCEEDED, "128 > 83, 128 from taproot control blocks")
+
         self.log.info("two inputs add up: depth 5 + 5 is 128 bytes, depth 5 + 3 is 64")
-        self.check(two_5_5, False, EXCEEDED)
+        self.check(two_5_5, False, EXCEEDED, "128 > 83, 128 from taproot control blocks")
         self.check(two_5_3, True)
 
         self.log.info("three inputs at depth 4 are 96 bytes, and an OP_RETURN output shares the 83 byte limit")
-        self.check(three_4, False, EXCEEDED)
+        self.check(three_4, False, EXCEEDED, "96 > 83, 96 from taproot control blocks")
         self.check(depth4_opreturn, True)
-        self.check(depth5_opreturn, False, EXCEEDED)
+        self.check(depth5_opreturn, False, EXCEEDED, "86 > 83, 64 from taproot control blocks")
 
         self.log.info("key-path and P2WSH spends are not charged, even where nothing is allowed")
         self.restart("-datacarriersize=0")

@@ -9,4 +9,7 @@ Policy
   internal key is not counted. Only native P2TR inputs with a well-formed
   control block size are counted. `-notaprootcontrolfreenodes` charges every
   node, a value of 7 or more never charges, and `-corepolicy` sets it to 128.
-  Consensus and block validation are untouched.
+  A refusal's details (`reject-details` in `testmempoolaccept`, and the
+  `sendrawtransaction` error) give the bytes counted, the limit, and how many
+  of them came from control blocks. Consensus and block validation are
+  untouched.
