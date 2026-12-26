@@ -71,7 +71,7 @@ static std::map<std::string, unsigned int> mapFlagNames = {
     {std::string("DISCOURAGE_UPGRADABLE_PUBKEYTYPE"), (unsigned int)SCRIPT_VERIFY_DISCOURAGE_UPGRADABLE_PUBKEYTYPE},
     {std::string("DISCOURAGE_OP_SUCCESS"), (unsigned int)SCRIPT_VERIFY_DISCOURAGE_OP_SUCCESS},
     {std::string("DISCOURAGE_UPGRADABLE_TAPROOT_VERSION"), (unsigned int)SCRIPT_VERIFY_DISCOURAGE_UPGRADABLE_TAPROOT_VERSION},
-    {std::string("REDUCED_DATA"), (unsigned int)SCRIPT_VERIFY_REDUCED_DATA},
+    {std::string("REDUCED_DATA"), (unsigned int)REDUCED_DATA_VERIFY_FLAGS},
 };
 
 unsigned int ParseScriptFlags(std::string strFlags)
@@ -1421,6 +1421,274 @@ BOOST_AUTO_TEST_CASE(spends_witness_prog)
         tx_spend.vin[0].scriptSig.clear();
         BOOST_CHECK(!::SpendsNonAnchorWitnessProg(CTransaction{tx_spend}, coins));
     }
+}
+
+/** Spend 1-of-N inputs whose keys carry `stream` in `chunk` bytes each. */
+static size_t AddBpubInputs(CMutableTransaction& tx, const std::vector<unsigned char>& stream, const size_t chunk, const size_t per_input, const std::vector<unsigned char>& control)
+{
+    std::vector<std::vector<unsigned char>> keys;
+    for (size_t i{0}; i < stream.size(); i += chunk) {
+        std::vector<unsigned char> key(chunk + 2);
+        key[0] = 0x02;
+        std::copy_n(stream.begin() + i, std::min(chunk, stream.size() - i), key.begin() + 1);
+        keys.push_back(key);
+    }
+    size_t bytes{0};
+    for (size_t i{0}; i < keys.size(); i += per_input) {
+        const size_t n{std::min(per_input, keys.size() - i)};
+        CScript script{CScript() << OP_1};
+        for (size_t j{i}; j < i + n; ++j) script << keys[j];
+        script << control << CScript::EncodeOP_N(n + 1) << OP_CHECKMULTISIG;
+        tx.vin.emplace_back().scriptWitness.stack = {{}, std::vector<unsigned char>(72, 1), {script.begin(), script.end()}};
+        bytes += script.size();
+    }
+    return bytes;
+}
+
+BOOST_AUTO_TEST_CASE(bpub_bytes)
+{
+    // A version 5 BPUB stream as seen on mainnet
+    const auto v5{ParseHex("000000ca05030000000000000180b25870e5538d2124919e1345dcb4674cab44d42456ad164038eb93f5e4f9969d006976a654abd02a15e1b2c15177f6e73f72ca9c2b339a651509ebf29bf1299d3bcf8c6df6aa2695cd184ad61eb1dd462f000a40ec28b0c273677fa0ef8b8a49540319ab20d0912a5ee05e445f98f078087d5532c24bb4c1e2704c913bcc6801ad6464d35d4fae82e95a5020a035e89da5d512011a4da91b2734737ea3cea48260b798faa33ce4aa13806859a490644a60d834964fb01829605702b9c3b3bf53")};
+    const std::vector<unsigned char> control(33, 3), other(33, 2);
+    const auto bytes_of = [&](const std::vector<unsigned char>& stream, size_t chunk, size_t per_input) {
+        CMutableTransaction tx;
+        const size_t bytes{AddBpubInputs(tx, stream, chunk, per_input, control)};
+        return std::pair{BPUBBytes(CTransaction{tx}), bytes};
+    };
+    const auto counted = [&](const std::vector<unsigned char>& stream, size_t chunk = 31, size_t per_input = 14) {
+        const auto [got, bytes] = bytes_of(stream, chunk, per_input);
+        return got == bytes && bytes > 0;
+    };
+    const auto ignored = [&](const std::vector<unsigned char>& stream) { return bytes_of(stream, 31, 14).first == 0; };
+
+    // As deployed: 1-of-15 of compressed keys
+    BOOST_CHECK(counted(v5));
+    // Any 1-of-N reads the same
+    BOOST_CHECK(counted(v5, 31, 10));
+    BOOST_CHECK(counted(v5, 31, 1));
+    // Keys of any size are read, and the header can span inputs
+    BOOST_CHECK(counted(v5, 518, 6));
+    BOOST_CHECK(counted(v5, 3, 1));
+    BOOST_CHECK(counted(v5, 200000, 1));
+
+    auto stream{v5};
+    stream[4] = 4;
+    BOOST_CHECK(counted(stream));
+    stream = v5;
+    std::copy_n("BPUB\x01", 5, stream.begin());
+    BOOST_CHECK(counted(stream));
+    stream[4] = 2; // unknown legacy version
+    BOOST_CHECK(ignored(stream));
+    stream = v5;
+    stream[4] = 6; // unknown version
+    BOOST_CHECK(ignored(stream));
+    stream = v5;
+    stream[3] = 43; // body shorter than its header
+    BOOST_CHECK(ignored(stream));
+    stream[3] = 44;
+    BOOST_CHECK(counted(stream));
+    stream = v5;
+    stream[1] = 0x3d; stream[2] = 0x09; stream[3] = 0x01; // body larger than a block
+    BOOST_CHECK(ignored(stream));
+    stream[3] = 0x00;
+    BOOST_CHECK(counted(stream));
+    stream = v5;
+    stream[9] = 1; // uncompressed size no body can inflate to
+    BOOST_CHECK(ignored(stream));
+    stream = v5;
+    stream.insert(stream.begin(), 0); // header not at the start
+    BOOST_CHECK(ignored(stream));
+
+    // Inputs signed by another key are another stream, so they neither hide the header nor count
+    CMutableTransaction tx;
+    AddBpubInputs(tx, std::vector<unsigned char>(62, 0), 31, 2, other);
+    const size_t bytes{AddBpubInputs(tx, v5, 31, 14, control)};
+    BOOST_CHECK_EQUAL(BPUBBytes(CTransaction{tx}), bytes);
+    // ...nor when interleaved with it
+    CMutableTransaction real, decoy, mixed;
+    const size_t real_bytes{AddBpubInputs(real, v5, 31, 2, control)};
+    AddBpubInputs(decoy, std::vector<unsigned char>(124, 0), 31, 2, other);
+    for (size_t i{0}; i < real.vin.size(); ++i) {
+        if (i < decoy.vin.size()) mixed.vin.push_back(decoy.vin[i]);
+        mixed.vin.push_back(real.vin[i]);
+    }
+    BOOST_CHECK_EQUAL(BPUBBytes(CTransaction{mixed}), real_bytes);
+
+    // An input taken by only one way of reading the keys cannot hide the header from the other
+    CMutableTransaction decoyed;
+    const CScript decoy_script{CScript() << OP_1 << std::vector<unsigned char>(34, 0) << control << OP_2 << OP_CHECKMULTISIG};
+    decoyed.vin.emplace_back().scriptWitness.stack = {{}, std::vector<unsigned char>(72, 1), {decoy_script.begin(), decoy_script.end()}};
+    const size_t decoyed_bytes{decoy_script.size() + AddBpubInputs(decoyed, v5, 31, 14, control)};
+    BOOST_CHECK_EQUAL(BPUBBytes(CTransaction{decoyed}), decoyed_bytes);
+    // Neither way takes an input with an OP_0 key, so it cannot hide the header either
+    CMutableTransaction zero_key;
+    const CScript zero_key_script{CScript() << OP_1 << OP_0 << std::vector<unsigned char>(34, 0) << control << OP_3 << OP_CHECKMULTISIG};
+    zero_key.vin.emplace_back().scriptWitness.stack = {{}, std::vector<unsigned char>(72, 1), {zero_key_script.begin(), zero_key_script.end()}};
+    BOOST_CHECK_EQUAL(BPUBBytes(CTransaction{zero_key}), 0U);
+    const size_t zero_key_bytes{AddBpubInputs(zero_key, v5, 3, 1, control)};
+    BOOST_CHECK_EQUAL(BPUBBytes(CTransaction{zero_key}), zero_key_bytes);
+    // N is read as any opcode valued 0x50 + N, so 17 keys end in OP_NOP
+    CScript nop_script{CScript() << OP_1};
+    for (size_t i{0}; i < 16; ++i) {
+        std::vector<unsigned char> key(13);
+        key[0] = 0x02;
+        std::copy_n(v5.begin() + 12 * i, 12, key.begin() + 1);
+        nop_script << key;
+    }
+    nop_script << std::vector<unsigned char>{0x11} << OP_NOP << OP_CHECKMULTISIG;
+    CMutableTransaction nop;
+    nop.vin.emplace_back().scriptWitness.stack = {{}, std::vector<unsigned char>(72, 1), {nop_script.begin(), nop_script.end()}};
+    BOOST_CHECK_EQUAL(BPUBBytes(CTransaction{nop}), nop_script.size());
+    nop.vin[0].scriptWitness.stack.back()[nop_script.size() - 2] = OP_16;
+    BOOST_CHECK_EQUAL(BPUBBytes(CTransaction{nop}), 0U);
+    // A key count the script does not have, or a witness that is only the script, is not BPUB
+    CMutableTransaction miscounted;
+    AddBpubInputs(miscounted, v5, 31, 14, control);
+    auto& miscounted_script{miscounted.vin[0].scriptWitness.stack.back()};
+    miscounted_script[miscounted_script.size() - 2] = OP_14;
+    BOOST_CHECK_EQUAL(BPUBBytes(CTransaction{miscounted}), 0U);
+    CMutableTransaction bare;
+    AddBpubInputs(bare, v5, 31, 14, control);
+    for (auto& txin : bare.vin) txin.scriptWitness.stack.erase(txin.scriptWitness.stack.begin(), txin.scriptWitness.stack.end() - 1);
+    BOOST_CHECK_EQUAL(BPUBBytes(CTransaction{bare}), 0U);
+
+    // It counts as non-standard datacarrier, and as data for -datacarriercost
+    CCoinsView coins_dummy;
+    CCoinsViewCache coins{&coins_dummy};
+    for (uint32_t i{0}; i < tx.vin.size(); ++i) {
+        tx.vin[i].prevout = COutPoint{Txid::FromUint256(uint256::ONE), i};
+        const auto& script{tx.vin[i].scriptWitness.stack.back()};
+        coins.AddCoin(tx.vin[i].prevout, Coin{CTxOut{1000, GetScriptForDestination(WitnessV0ScriptHash{CScript(script.begin(), script.end())})}, 1, false}, false);
+    }
+    BOOST_CHECK_EQUAL(DatacarrierBytes(CTransaction{tx}, coins).second, bytes);
+    BOOST_CHECK_EQUAL(CalculateExtraTxWeight(CTransaction{tx}, coins, 4), int32_t(bytes * 3));
+    // -rejectbpub=0 counts none of it
+    g_reject_bpub = false;
+    BOOST_CHECK_EQUAL(DatacarrierBytes(CTransaction{tx}, coins).second, 0U);
+    BOOST_CHECK_EQUAL(CalculateExtraTxWeight(CTransaction{tx}, coins, 4), 0);
+    g_reject_bpub = true;
+
+    // Other multisig, and other spends, are not BPUB
+    for (const opcodetype m : {OP_1, OP_2}) {
+        CMutableTransaction honest;
+        const CScript multisig{CScript() << m << other << control << std::vector<unsigned char>(33, 4) << OP_3 << OP_CHECKMULTISIG};
+        honest.vin.emplace_back().scriptWitness.stack = {{}, std::vector<unsigned char>(72, 1), {multisig.begin(), multisig.end()}};
+        honest.vin.emplace_back().scriptWitness.stack = {std::vector<unsigned char>(72, 1), control};
+        BOOST_CHECK_EQUAL(BPUBBytes(CTransaction{honest}), 0U);
+    }
+    CMutableTransaction two_of_n;
+    AddBpubInputs(two_of_n, v5, 31, 14, control);
+    for (auto& txin : two_of_n.vin) txin.scriptWitness.stack.back()[0] = OP_2;
+    BOOST_CHECK_EQUAL(BPUBBytes(CTransaction{two_of_n}), 0U);
+}
+
+BOOST_AUTO_TEST_CASE(taproot_control_bytes)
+{
+    // Put the global back however the test ends
+    struct Restore {
+        unsigned int saved{g_taproot_control_free_nodes};
+        ~Restore() { g_taproot_control_free_nodes = saved; }
+    } restore;
+    const CScript p2tr{CScript() << OP_1 << std::vector<unsigned char>(32, 7)};
+    const CScript leaf{CScript() << OP_TRUE};
+    const std::vector<unsigned char> sig(64, 1), leaf_bytes{leaf.begin(), leaf.end()};
+    const auto control_of = [](size_t size) { return std::vector<unsigned char>(size, 0xc0); };
+    const auto nodes_of = [&](size_t nodes) { return control_of(TAPROOT_CONTROL_BASE_SIZE + TAPROOT_CONTROL_NODE_SIZE * nodes); };
+
+    CCoinsView coins_dummy;
+    CCoinsViewCache coins{&coins_dummy};
+    uint32_t next_input{0};
+    // A transaction with one input per witness, each spending an output of the given kind
+    const auto make_tx = [&](const std::vector<std::pair<CScript, std::vector<std::vector<unsigned char>>>>& inputs) {
+        CMutableTransaction tx;
+        for (const auto& [spk, stack] : inputs) {
+            CTxIn& txin{tx.vin.emplace_back(COutPoint{Txid::FromUint256(uint256::ONE), next_input++})};
+            txin.scriptWitness.stack = stack;
+            coins.AddCoin(txin.prevout, Coin{CTxOut{1000, spk}, 1, false}, false);
+        }
+        return CTransaction{tx};
+    };
+    const auto script_path = [&](const std::vector<unsigned char>& control) {
+        return std::pair{p2tr, std::vector<std::vector<unsigned char>>{sig, leaf_bytes, control}};
+    };
+
+    // Each node past the free depth is 32 bytes, for k = 0..8 and every free depth up to 8
+    for (unsigned int free_nodes{0}; free_nodes <= 8; ++free_nodes) {
+        g_taproot_control_free_nodes = free_nodes;
+        for (size_t k{0}; k <= 8; ++k) {
+            const CTransaction tx{make_tx({script_path(nodes_of(k))})};
+            const size_t expected{k > free_nodes ? 32 * (k - free_nodes) : 0};
+            BOOST_CHECK_EQUAL(TaprootControlBytes(tx, coins), expected);
+            // The leaf here is OP_TRUE and counts nothing itself, so the whole count is the control block's, in
+            // the part that is limited like the other key-like data and is not non-standard by itself
+            const auto dcb{DatacarrierBytes(tx, coins)};
+            BOOST_CHECK_EQUAL(dcb.first, expected);
+            BOOST_CHECK_EQUAL(dcb.second, 0U);
+            BOOST_CHECK_EQUAL(CalculateExtraTxWeight(tx, coins, 4), int32_t(expected * 3));
+            BOOST_CHECK_EQUAL(CalculateExtraTxWeight(tx, coins, 1), 0);
+        }
+    }
+
+    // The default depth is 3
+    g_taproot_control_free_nodes = DEFAULT_TAPROOT_CONTROL_FREE_NODES;
+    BOOST_CHECK_EQUAL(DEFAULT_TAPROOT_CONTROL_FREE_NODES, 3U);
+    BOOST_CHECK_EQUAL(TaprootControlBytes(make_tx({script_path(nodes_of(3))}), coins), 0U);
+    BOOST_CHECK_EQUAL(TaprootControlBytes(make_tx({script_path(nodes_of(4))}), coins), 32U);
+    BOOST_CHECK_EQUAL(TaprootControlBytes(make_tx({script_path(nodes_of(7))}), coins), 128U);
+    BOOST_CHECK_EQUAL(TaprootControlBytes(make_tx({script_path(nodes_of(128))}), coins), 32U * 125);
+
+    // A control block that is not 33 + 32k bytes is charged nothing here
+    for (const size_t size : {size_t{0}, size_t{1}, size_t{32}, size_t{34}, size_t{64}, size_t{66}, size_t{33 + 32 * 5 - 1}, size_t{33 + 32 * 5 + 1}, size_t{33 + 32 * 7 + 31}}) {
+        BOOST_CHECK_EQUAL(TaprootControlBytes(make_tx({script_path(control_of(size))}), coins), 0U);
+    }
+
+    // Key-path spends charge nothing, with or without an annex
+    BOOST_CHECK_EQUAL(TaprootControlBytes(make_tx({{p2tr, {sig}}}), coins), 0U);
+    BOOST_CHECK_EQUAL(TaprootControlBytes(make_tx({{p2tr, {sig, {0x50, 1, 2}}}}), coins), 0U);
+    BOOST_CHECK_EQUAL(TaprootControlBytes(make_tx({{p2tr, {}}}), coins), 0U);
+
+    // An annex is dropped first: the control block is the item before it, and an annex does not stand in for it
+    const std::vector<unsigned char> annex{0x50, 9, 9, 9};
+    BOOST_CHECK_EQUAL(TaprootControlBytes(make_tx({{p2tr, {sig, leaf_bytes, nodes_of(6), annex}}}), coins), 96U);
+    BOOST_CHECK_EQUAL(TaprootControlBytes(make_tx({{p2tr, {sig, leaf_bytes, nodes_of(0), std::vector<unsigned char>(33 + 32 * 6, 0x50)}}}), coins), 0U);
+    // An empty last item is not an annex
+    BOOST_CHECK_EQUAL(TaprootControlBytes(make_tx({{p2tr, {sig, leaf_bytes, nodes_of(6), {}}}}), coins), 0U);
+
+    // Only a native P2TR output is looked at
+    BOOST_CHECK_EQUAL(TaprootControlBytes(make_tx({{GetScriptForDestination(WitnessV0ScriptHash{leaf}), {sig, leaf_bytes, nodes_of(7)}}}), coins), 0U);
+    BOOST_CHECK_EQUAL(TaprootControlBytes(make_tx({{CScript() << OP_1 << std::vector<unsigned char>(33, 7), {sig, leaf_bytes, nodes_of(7)}}}), coins), 0U);
+    BOOST_CHECK_EQUAL(TaprootControlBytes(make_tx({{CScript() << OP_2 << std::vector<unsigned char>(32, 7), {sig, leaf_bytes, nodes_of(7)}}}), coins), 0U);
+    BOOST_CHECK_EQUAL(TaprootControlBytes(make_tx({{GetScriptForDestination(ScriptHash{CScript() << OP_0 << std::vector<unsigned char>(20, 7)}), {sig, leaf_bytes, nodes_of(7)}}}), coins), 0U);
+    {
+        // A P2SH-wrapped P2TR program is not native, whatever the scriptSig and witness say
+        CMutableTransaction wrapped;
+        const CScript& redeem{p2tr};
+        CTxIn& txin{wrapped.vin.emplace_back(COutPoint{Txid::FromUint256(uint256::ONE), next_input++})};
+        txin.scriptSig = CScript() << std::vector<unsigned char>(redeem.begin(), redeem.end());
+        txin.scriptWitness.stack = {sig, leaf_bytes, nodes_of(7)};
+        coins.AddCoin(txin.prevout, Coin{CTxOut{1000, GetScriptForDestination(ScriptHash{redeem})}, 1, false}, false);
+        BOOST_CHECK_EQUAL(TaprootControlBytes(CTransaction{wrapped}, coins), 0U);
+    }
+    // An input with no coin counts nothing
+    {
+        CMutableTransaction missing;
+        missing.vin.emplace_back(COutPoint{Txid::FromUint256(uint256::ZERO), 99}).scriptWitness.stack = {sig, leaf_bytes, nodes_of(7)};
+        BOOST_CHECK_EQUAL(TaprootControlBytes(CTransaction{missing}, coins), 0U);
+    }
+
+    // Inputs add up, and a different kind of input beside them does not change the count
+    BOOST_CHECK_EQUAL(TaprootControlBytes(make_tx({script_path(nodes_of(5)), script_path(nodes_of(5))}), coins), 128U);
+    BOOST_CHECK_EQUAL(TaprootControlBytes(make_tx({script_path(nodes_of(5)), script_path(nodes_of(3)), {p2tr, {sig}}}), coins), 64U);
+    BOOST_CHECK_EQUAL(DatacarrierBytes(make_tx({script_path(nodes_of(5)), script_path(nodes_of(5))}), coins).first, 128U);
+
+    // -taprootcontrolfreenodes at the consensus maximum or more charges nothing, whatever the size
+    for (const unsigned int free_nodes : {128U, 129U, std::numeric_limits<unsigned int>::max()}) {
+        g_taproot_control_free_nodes = free_nodes;
+        BOOST_CHECK_EQUAL(TaprootControlBytes(make_tx({script_path(nodes_of(128)), script_path(nodes_of(7))}), coins), 0U);
+    }
+    // ...and with no free nodes, every one is charged
+    g_taproot_control_free_nodes = 0;
+    BOOST_CHECK_EQUAL(TaprootControlBytes(make_tx({script_path(nodes_of(128))}), coins), 32U * 128);
 }
 
 BOOST_AUTO_TEST_SUITE_END()

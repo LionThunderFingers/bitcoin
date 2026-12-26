@@ -75,7 +75,7 @@ static const int MAX_FEELER_CONNECTIONS = 1;
 /** -listen default */
 static const bool DEFAULT_LISTEN = true;
 /** -v2onlyclearnet default */
-static constexpr bool DEFAULT_V2_ONLY_CLEARNET{false};
+inline constexpr bool DEFAULT_V2_ONLY_CLEARNET{false};
 /** The maximum number of peer connections to maintain. */
 static const unsigned int DEFAULT_MAX_PEER_CONNECTIONS = 125;
 /** The default for -maxuploadtarget. 0 = Unlimited */
@@ -675,6 +675,9 @@ struct CNodeOptions
     bool forced_inbound{false};
     size_t recv_flood_size{DEFAULT_MAXRECEIVEBUFFER * 1000};
     bool use_v2transport = false;
+    // True if inbound_onion is only assumed: the connection arrived on a listener that also takes clearnet
+    // connections (no -bind=...=onion is configured), so it may not have come through Tor at all.
+    bool inbound_onion_assumed{false};
 };
 
 /** Information about a peer */
@@ -722,6 +725,8 @@ public:
     const std::string m_dest;
     //! Whether this peer is an inbound onion, i.e. connected via our Tor onion service.
     const bool m_inbound_onion;
+    //! Whether m_inbound_onion is only assumed from a listener shared with clearnet (see CNodeOptions).
+    const bool m_inbound_onion_assumed;
     std::atomic<int> nVersion{0};
     Mutex m_subver_mutex;
     /**
@@ -745,6 +750,8 @@ public:
     const uint64_t nKeyedNetGroup;
     std::atomic_bool fPauseRecv{false};
     std::atomic_bool fPauseSend{false};
+    /** When was fPauseSend last set from false to true */
+    std::atomic<std::chrono::seconds> m_pause_send_since{0s};
 
     /** Network key used to prevent fingerprinting our node across networks.
      *  Influenced by the network and the bind address (+ bind port for inbounds) */
@@ -1069,6 +1076,12 @@ public:
     virtual bool HasAllDesirableServiceFlags(ServiceFlags services) const = 0;
 
     /**
+     * Callback to determine whether one more outbound peer of this type that
+     * lacks NODE_BLAKE2B would be kept rather than dropped at the handshake.
+     */
+    virtual bool CanTolerateStaleOutbound(ConnectionType conn_type) const = 0;
+
+    /**
     * Process protocol messages received from a given node
     *
     * @param[in]   pnode           The node which we have received messages from.
@@ -1260,16 +1273,18 @@ public:
     // Count the number of block-relay-only peers we have over our limit.
     int GetExtraBlockRelayCount() const;
 
+    /** NetEventsInterface::CanTolerateStaleOutbound, given the -maxstaleoutbound
+     *  budget the caller enforces. */
+    bool CanTolerateStaleOutbound(ConnectionType conn_type, unsigned int max_stale) const EXCLUSIVE_LOCKS_REQUIRED(!m_nodes_mutex);
+
     /** Demote an outbound peer that did not advertise NODE_BLAKE2B to an
      *  additional connection: give up its automatic outbound semaphore slot (so
      *  we keep looking for a preferred peer) and stop counting it as our outbound
      *  coverage of its network. A demoted peer draws on the inbound budget, so it
-     *  is kept only while fewer than max_stale are already tolerated, its outbound
-     *  target is not already filled (by preferred or stale peers alike), and the
-     *  inbound budget has room; otherwise this sets fDisconnect and returns false
-     *  without demoting. Does its own logging. Must not be called on an already-
-     *  demoted peer (Assert): the version handler guarantees this by rejecting
-     *  redundant VERSION messages. */
+     *  is kept only while CheckStaleOutboundRoom finds room for it; otherwise this
+     *  sets fDisconnect and returns false without demoting. Does its own logging.
+     *  Must not be called on an already-demoted peer (Assert): the version handler
+     *  guarantees this by rejecting redundant VERSION messages. */
     bool DemoteToStaleOutbound(CNode& node, unsigned int max_stale) EXCLUSIVE_LOCKS_REQUIRED(!m_nodes_mutex);
 
     bool AddNode(const AddedNodeParams& add) EXCLUSIVE_LOCKS_REQUIRED(!m_added_nodes_mutex);
@@ -1343,7 +1358,34 @@ public:
 
     bool MultipleManualOrFullOutboundConns(Network net) const EXCLUSIVE_LOCKS_REQUIRED(m_nodes_mutex);
 
+    /**
+     * Whether a connection with a peer on this network must be v2 only.
+     *
+     * Returns true when -v2onlyclearnet is set and the peer is reached over
+     * clearnet (IPv4/IPv6), whose traffic is visible to passive network
+     * observers. Tor/I2P/CJDNS peers are already encrypted, and non-routable
+     * (local/loopback) traffic never leaves the LAN, so both can be v1.
+     *
+     * @param net network the peer is connected through. Use RequiresV2Dest()
+     * when opening one, since the destination network may not be known locally.
+     */
+    bool RequiresV2Peer(Network net) const;
+
 private:
+    /**
+     * Whether an outbound connection to this destination must be v2 only.
+     *
+     * Same as RequiresV2Peer(), except that when bitcoind delegates DNS to a
+     * name proxy (ex: Tor) the destination is left unresolved for the proxy to
+     * look up, so its network isn't known locally. Assume the worst case there
+     * and require v2, rather than send plaintext to what is most likely a
+     * clearnet peer.
+     *
+     * @param addr      target address, invalid if left for a name proxy to resolve
+     * @param dest_name destination string, empty if connecting by resolved address
+     */
+    bool RequiresV2Dest(const CNetAddr& addr, std::string_view dest_name) const;
+
     struct ListenSocket {
     public:
         std::shared_ptr<Sock> sock;
@@ -1360,6 +1402,17 @@ private:
     //! returns the time left in the current max outbound cycle
     //! in case of no limit, it will always return 0
     std::chrono::seconds GetMaxOutboundTimeLeftInCycle_() const EXCLUSIVE_LOCKS_REQUIRED(m_total_bytes_sent_mutex);
+
+    struct StaleOutboundRoom {
+        //! Unset if another stale outbound peer fits, else why not, for logging.
+        std::optional<std::string> refusal;
+        unsigned int num_stale{0};
+    };
+
+    /** Counts that decide whether another stale outbound peer fits.
+     *  `exclude`, when set, is skipped while counting, so a peer that has already
+     *  connected is measured the same way as one that has not. */
+    StaleOutboundRoom CheckStaleOutboundRoom(ConnectionType conn_type, unsigned int max_stale, const CNode* exclude) const EXCLUSIVE_LOCKS_REQUIRED(m_nodes_mutex);
 
     bool BindListenPort(const CService& bindAddr, bilingual_str& strError, NetPermissionFlags permissions);
     bool Bind(const CService& addr, unsigned int flags, NetPermissionFlags permissions);
@@ -1479,24 +1532,6 @@ private:
      * @return           bool        Whether a preferred network was found.
      */
     bool MaybePickPreferredNetwork(std::optional<Network>& network);
-
-    /**
-     * Whether an outbound connection to this destination must be v2 only.
-     *
-     * Returns true when -v2onlyclearnet is set AND either:
-     *   - the resolved address is clearnet (IPv4/IPv6) OR
-     *   - the address is unresolved and a destination string was supplied.
-     *     if bitcoind delegates DNS to a name proxy (ex: Tor), we can't tell
-     *     locally whether the name resolves to clearnet or not, so we assume
-     *     the worst case and require v2 to avoid sending plaintext.
-     *
-     * Connections to non-routable (local/loopback) addresses can be v1 since
-     * their traffic never leaves the LAN.
-     *
-     * @param addr      target address (maybe unresolved)
-     * @param dest_name destination string (or empty if connecting by resolved address)
-     */
-    bool RequiresV2ForOutbound(const CNetAddr& addr, std::string_view dest_name) const;
 
     // Whether the node should be passed out in ForEach* callbacks
     static bool NodeFullyConnected(const CNode* pnode);
@@ -1696,9 +1731,9 @@ private:
     bool m_capture_messages{false};
 
     /**
-     * option for restricting outbound clearnet connections (IPv4/IPv6) to v2 only.
-     * outbound connections to IPv4/IPv6 need to be v2 connections.
-     * outbound connections to Tor/I2P/CJDNS can be v1 or v2 connections.
+     * option for restricting outbound and inbound clearnet connections (IPv4/IPv6) to v2 only.
+     * connections to IPv4/IPv6 need to be v2 connections.
+     * connections to Tor/I2P/CJDNS can be v1 or v2 connections.
      */
     bool m_v2only_clearnet{DEFAULT_V2_ONLY_CLEARNET};
 

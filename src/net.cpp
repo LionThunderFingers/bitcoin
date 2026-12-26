@@ -212,7 +212,7 @@ static std::vector<CAddress> ConvertSeeds(const std::vector<uint8_t> &vSeedsIn)
     while (!s.eof()) {
         CService endpoint;
         s >> endpoint;
-        CAddress addr{endpoint, SeedsServiceFlags()};
+        CAddress addr{endpoint, SeedsAssumedServiceFlags()};
         addr.nTime = rng.rand_uniform_delay(Now<NodeSeconds>() - one_week, -one_week);
         LogDebug(BCLog::NET, "Added hardcoded seed: %s\n", addr.ToStringAddrPort());
         vSeedsOut.push_back(addr);
@@ -474,8 +474,10 @@ CNode* CConnman::ConnectNode(CAddress addrConnect, const char *pszDest, bool fCo
     std::unique_ptr<i2p::sam::Session> i2p_transient_session;
 
     for (auto& target_addr: connect_to) {
-        if (RequiresV2ForOutbound(target_addr, pszDest ? pszDest : "") && !use_v2transport) {
-            LogDebug(BCLog::NET, "skipping v1 connection to %s (-v2onlyclearnet)\n", target_addr.ToStringAddrPort());
+        const std::string_view dest_name{pszDest ? pszDest : ""};
+        if (RequiresV2Dest(target_addr, dest_name) && !use_v2transport) {
+            LogDebug(BCLog::NET, "skipping v1 connection to %s (-v2onlyclearnet)\n",
+                     target_addr.IsValid() ? target_addr.ToStringAddrPort() : std::string{dest_name});
             continue;
         }
         if (target_addr.IsValid()) {
@@ -1692,7 +1694,11 @@ std::pair<size_t, bool> CConnman::SocketSendData(CNode& node) const
         }
     }
 
-    node.fPauseSend = node.m_send_memusage + node.m_transport->GetSendMemoryUsage() > nSendBufferMaxSize;
+    const bool pause_send{node.m_send_memusage + node.m_transport->GetSendMemoryUsage() > nSendBufferMaxSize};
+    if (pause_send && !node.fPauseSend) {
+        node.m_pause_send_since = GetTime<std::chrono::seconds>();
+    }
+    node.fPauseSend = pause_send;
 
     if (it == node.vSendMsg.end()) {
         assert(node.m_send_memusage == 0);
@@ -1813,6 +1819,10 @@ void CConnman::CreateNodeFromAcceptedSocket(std::unique_ptr<Sock>&& sock,
             return std::find(m_onion_binds.begin(), m_onion_binds.end(), addr_bind) != m_onion_binds.end();
         }
     }();
+    // Without a -bind=...=onion listener, an onion inbound is an assumption about a listener that
+    // clearnet peers can reach too. A connection from the bind address itself comes from this host
+    // (such as a Tor daemon whose onion service points at that address), so it is not in doubt.
+    const bool inbound_onion_assumed{inbound_onion && m_onion_binds.empty() && CNetAddr{addr} != CNetAddr{addr_bind}};
 
     // Tor inbound connections do not reveal the peer's actual network address.
     // Therefore do not apply address-based whitelist permissions to them.
@@ -1906,6 +1916,7 @@ void CConnman::CreateNodeFromAcceptedSocket(std::unique_ptr<Sock>&& sock,
                                  .forced_inbound = forced,
                                  .recv_flood_size = nReceiveFloodSize,
                                  .use_v2transport = use_v2transport,
+                                 .inbound_onion_assumed = inbound_onion_assumed,
                              });
     pnode->AddRef();
     m_msgproc->InitializeNode(*pnode, local_services);
@@ -1998,14 +2009,18 @@ void CConnman::DisconnectNodes()
                 // Add to reconnection list if appropriate. We don't reconnect right here, because
                 // the creation of a connection is a blocking operation (up to several seconds),
                 // and we don't want to hold up the socket handler thread for that long.
-                if (network_active && !RequiresV2ForOutbound(pnode->addr, pnode->m_dest) && pnode->m_transport->ShouldReconnectV1()) {
-                    reconnections_to_add.push_back({
-                        .addr_connect = pnode->addr,
-                        .grant = std::move(pnode->grantOutbound),
-                        .destination = pnode->m_dest,
-                        .conn_type = pnode->m_conn_type,
-                        .use_v2transport = false});
-                    LogDebug(BCLog::NET, "retrying with v1 transport protocol for peer=%d\n", pnode->GetId());
+                if (network_active && pnode->m_transport->ShouldReconnectV1()) {
+                    if (RequiresV2Dest(pnode->addr, pnode->m_dest)) {
+                        LogDebug(BCLog::NET, "not retrying with v1 transport protocol for peer=%d (-v2onlyclearnet)\n", pnode->GetId());
+                    } else {
+                        reconnections_to_add.push_back({
+                            .addr_connect = pnode->addr,
+                            .grant = std::move(pnode->grantOutbound),
+                            .destination = pnode->m_dest,
+                            .conn_type = pnode->m_conn_type,
+                            .use_v2transport = false});
+                        LogDebug(BCLog::NET, "retrying with v1 transport protocol for peer=%d\n", pnode->GetId());
+                    }
                 }
 
                 // release outbound grant (if any)
@@ -2102,6 +2117,17 @@ bool CConnman::InactivityCheck(const CNode& node, std::chrono::microseconds now)
             node.DisconnectMsg(fLogIPs)
         );
         return true;
+    }
+
+    if (node.fPauseSend) {
+        const auto last_pause{node.m_pause_send_since.load()};
+        if (now > last_pause + TIMEOUT_INTERVAL) {
+            LogDebug(BCLog::NET,
+                "send buffer full for %is, %s", Ticks<std::chrono::seconds>(now - last_pause),
+                node.DisconnectMsg(fLogIPs)
+            );
+            return true;
+        }
     }
 
     if (!node.fSuccessfullyConnected) {
@@ -2435,7 +2461,7 @@ void CConnman::ThreadDNSAddressSeed()
                 const auto addresses{LookupHost(host, nMaxIPs, true)};
                 if (!addresses.empty()) {
                     for (const CNetAddr& ip : addresses) {
-                        CAddress addr = CAddress(CService(ip, m_params.GetDefaultPort()), requiredServiceBits);
+                        CAddress addr = CAddress(CService(ip, m_params.GetDefaultPort()), SeedsAssumedServiceFlags());
                         addr.nTime = rng.rand_uniform_delay(Now<NodeSeconds>() - 3 * 24h, -4 * 24h); // use a random age between 3 and 7 days old
                         vAdd.push_back(addr);
                         found++;
@@ -2552,69 +2578,74 @@ int CConnman::GetExtraBlockRelayCount() const
     return std::max(block_relay_peers - m_max_outbound_block_relay, 0);
 }
 
+CConnman::StaleOutboundRoom CConnman::CheckStaleOutboundRoom(ConnectionType conn_type, unsigned int max_stale, const CNode* exclude) const
+{
+    AssertLockHeld(m_nodes_mutex);
+    // The stale count is derived from the flag rather than kept in a separate
+    // counter, so it can never drift out of sync with the connections it
+    // describes. num_stale is unsigned to match max_stale (-maxstaleoutbound);
+    // inbound_equiv is int to match m_max_inbound, so neither comparison trips
+    // -Wsign-compare.
+    StaleOutboundRoom room;
+    int inbound_equiv{0};
+    int same_target{0};
+    for (const CNode* pnode : m_nodes) {
+        if (pnode == exclude || pnode->fDisconnect) continue;
+        // A demoted stale peer draws on the inbound budget, like a real inbound.
+        if (pnode->m_is_stale_outbound) {
+            ++room.num_stale;
+            ++inbound_equiv;
+        } else if (pnode->IsInboundConn()) {
+            ++inbound_equiv;
+        }
+        // Peers filling this outbound target, preferred or stale alike: a demoted
+        // peer keeps its connection type.
+        if (pnode->m_conn_type == conn_type) ++same_target;
+    }
+    Assume(conn_type == ConnectionType::OUTBOUND_FULL_RELAY || conn_type == ConnectionType::BLOCK_RELAY);
+    const int max_same_target{conn_type == ConnectionType::OUTBOUND_FULL_RELAY ? m_max_outbound_full_relay : m_max_outbound_block_relay};
+    if (room.num_stale >= max_stale) {
+        room.refusal = strprintf("already have %u stale outbound peers (limit %u)", room.num_stale, max_stale);
+    } else if (same_target >= max_same_target) {
+        // Tolerating a stale peer is only worthwhile while it fills a gap in the
+        // outbound target. Once that target is met, by preferred peers, already
+        // tolerated stale ones, or a mix, another stale peer buys us nothing.
+        room.refusal = strprintf("the outbound target is already full (%d/%d)", same_target, max_same_target);
+    } else if (inbound_equiv >= m_max_inbound) {
+        // Demoting releases the outbound slot, which we then refill toward the
+        // outbound target, so the peer must fit the inbound budget or a later
+        // outbound connection would push us past -maxconnections.
+        room.refusal = "no room within -maxconnections";
+    }
+    return room;
+}
+
+bool CConnman::CanTolerateStaleOutbound(ConnectionType conn_type, unsigned int max_stale) const
+{
+    LOCK(m_nodes_mutex);
+    return !CheckStaleOutboundRoom(conn_type, max_stale, /*exclude=*/nullptr).refusal.has_value();
+}
+
 bool CConnman::DemoteToStaleOutbound(CNode& node, unsigned int max_stale)
 {
     // The version handler rejects a redundant VERSION before the stale gate, so
     // a peer is never demoted twice; assert that rather than guarding for it.
     Assert(!node.m_is_stale_outbound);
     // m_nodes_mutex guards grantOutbound and m_network_conn_counts, and lets us
-    // count peers without racing the socket handler. The stale count is derived
-    // from the flag here rather than kept in a separate counter, so it can never
-    // drift out of sync with the connections it describes. num_stale is unsigned
-    // to match max_stale (-maxstaleoutbound); inbound_equiv is int to match
-    // m_max_inbound, so neither comparison trips -Wsign-compare.
+    // count peers without racing the socket handler.
     LOCK(m_nodes_mutex);
     if (node.fDisconnect) return false;
-    const ConnectionType conn_type{node.m_conn_type};
-    unsigned int num_stale{0};
-    int inbound_equiv{0};
-    int same_target{0};
-    for (const CNode* pnode : m_nodes) {
-        if (pnode->fDisconnect) continue;
-        // A demoted stale peer draws on the inbound budget, like a real inbound.
-        if (pnode->m_is_stale_outbound) {
-            ++num_stale;
-            ++inbound_equiv;
-        } else if (pnode->IsInboundConn()) {
-            ++inbound_equiv;
-        }
-        // Peers filling this outbound target, preferred or stale alike. A demoted
-        // peer keeps its connection type, so this counts both, and node itself
-        // is still in m_nodes here, so it counts towards its own target too.
-        if (pnode->m_conn_type == conn_type) ++same_target;
-    }
-    if (num_stale >= max_stale) {
-        LogDebug(BCLog::NET, "peer lacks NODE_BLAKE2B and already have %u stale outbound peers (limit %u), %s\n",
-                 num_stale, max_stale, node.DisconnectMsg(fLogIPs));
-        node.fDisconnect = true;
-        return false;
-    }
-    // Tolerating a stale peer is only worthwhile while it fills a gap in the
-    // outbound target. Once that target is met, by preferred peers, already
-    // tolerated stale ones, or a mix, another stale peer buys us nothing.
-    // same_target includes node, so compare with > and report the rest.
-    const int max_same_target{node.IsFullOutboundConn() ? m_max_outbound_full_relay : m_max_outbound_block_relay};
-    if (same_target > max_same_target) {
-        LogDebug(BCLog::NET, "peer lacks NODE_BLAKE2B and the outbound target is already full (%d/%d), %s\n",
-                 same_target - 1, max_same_target, node.DisconnectMsg(fLogIPs));
-        node.fDisconnect = true;
-        return false;
-    }
-    // Demoting releases the outbound slot, which we then refill toward the
-    // outbound target, so the peer must fit the inbound budget or a later
-    // outbound connection would push us past -maxconnections.
-    if (inbound_equiv >= m_max_inbound) {
-        LogDebug(BCLog::NET, "peer lacks NODE_BLAKE2B and no room within -maxconnections, %s\n",
-                 node.DisconnectMsg(fLogIPs));
+    const StaleOutboundRoom room{CheckStaleOutboundRoom(node.m_conn_type, max_stale, &node)};
+    if (room.refusal) {
+        LogDebug(BCLog::NET, "peer lacks NODE_BLAKE2B and %s, %s\n", *room.refusal, node.DisconnectMsg(fLogIPs));
         node.fDisconnect = true;
         return false;
     }
     node.m_is_stale_outbound = true;
     node.grantOutbound.Release();
     if (node.IsManualOrFullOutboundConn()) --m_network_conn_counts[node.addr.GetNetwork()];
-    ++num_stale;
     LogDebug(BCLog::NET, "connected to stale outbound peer (%u/%u), %s\n",
-             num_stale, max_stale, node.ConnectionTypeAsString());
+             room.num_stale + 1, max_stale, node.ConnectionTypeAsString());
     return true;
 }
 
@@ -2637,11 +2668,17 @@ bool CConnman::MultipleManualOrFullOutboundConns(Network net) const
     return m_network_conn_counts[net] > 1;
 }
 
-bool CConnman::RequiresV2ForOutbound(const CNetAddr& addr, std::string_view dest_name) const
+bool CConnman::RequiresV2Peer(Network net) const
 {
-    if (!m_v2only_clearnet) return false;
-    if (IsClearnet(addr.GetNetClass())) return true;
-    return !addr.IsValid() && !dest_name.empty();
+    return m_v2only_clearnet && IsClearnet(net);
+}
+
+bool CConnman::RequiresV2Dest(const CNetAddr& addr, std::string_view dest_name) const
+{
+    // A name proxy resolves the destination for us, so we can't tell locally which
+    // network it belongs to. Assume clearnet, the worst case.
+    if (!addr.IsValid() && !dest_name.empty()) return m_v2only_clearnet;
+    return RequiresV2Peer(addr.GetNetClass());
 }
 
 bool CConnman::MaybePickPreferredNetwork(std::optional<Network>& network)
@@ -2696,6 +2733,8 @@ void CConnman::ThreadOpenConnections(const std::vector<std::string> connect, Spa
     auto next_feeler = start + rng.rand_exp_duration(FEELER_INTERVAL);
     auto next_extra_block_relay = start + rng.rand_exp_duration(EXTRA_BLOCK_RELAY_ONLY_PEER_INTERVAL);
     auto next_extra_network_peer{start + rng.rand_exp_duration(EXTRA_NETWORK_PEER_INTERVAL)};
+    constexpr auto BLAKE2B_SEARCH_INTERVAL{30s};
+    auto next_blake2b_search{start};
     const bool dnsseed = gArgs.GetBoolArg("-dnsseed", DEFAULT_DNSSEED);
     bool add_fixed_seeds = gArgs.GetBoolArg("-fixedseeds", DEFAULT_FIXEDSEEDS);
     const bool use_seednodes{!gArgs.GetArgs("-seednode").empty()};
@@ -2847,16 +2886,27 @@ void CConnman::ThreadOpenConnections(const std::vector<std::string> connect, Spa
         // block-relay-only peer (to confirm our tip is current, see below) or the next_feeler
         // timer to decide if we should open a FEELER.
 
+        // A connection that would no longer tolerate a stale peer can only go to
+        // a NODE_BLAKE2B one. There may be none, or only addresses that claim the
+        // bit and never complete a handshake, so such a connection waits while a
+        // feeler is due: stale peers holding the target then never keep feelers
+        // from being made. It also waits after addrman was found to hold no
+        // NODE_BLAKE2B address at all, rather than walking it twice a second. A
+        // connection that may still go to a stale peer goes ahead as usual.
+        const bool feeler_due{now > next_feeler};
+        const bool blake2b_wait{now < next_blake2b_search};
+        const auto may_open{[&](ConnectionType type) { return !(feeler_due || blake2b_wait) || m_msgproc->CanTolerateStaleOutbound(type); }};
+
         if (!m_anchors.empty() && (nOutboundBlockRelay < m_max_outbound_block_relay)) {
             conn_type = ConnectionType::BLOCK_RELAY;
             anchor = true;
-        } else if (nOutboundFullRelay < m_max_outbound_full_relay) {
+        } else if (nOutboundFullRelay < m_max_outbound_full_relay && may_open(ConnectionType::OUTBOUND_FULL_RELAY)) {
             // OUTBOUND_FULL_RELAY
-        } else if (nOutboundBlockRelay < m_max_outbound_block_relay) {
+        } else if (nOutboundBlockRelay < m_max_outbound_block_relay && may_open(ConnectionType::BLOCK_RELAY)) {
             conn_type = ConnectionType::BLOCK_RELAY;
-        } else if (GetTryNewOutboundPeer()) {
+        } else if (GetTryNewOutboundPeer() && may_open(ConnectionType::OUTBOUND_FULL_RELAY)) {
             // OUTBOUND_FULL_RELAY
-        } else if (now > next_extra_block_relay && m_start_extra_block_relay_peers) {
+        } else if (now > next_extra_block_relay && m_start_extra_block_relay_peers && may_open(ConnectionType::BLOCK_RELAY)) {
             // Periodically connect to a peer (using regular outbound selection
             // methodology from addrman) and stay connected long enough to sync
             // headers, but not much else.
@@ -2899,6 +2949,18 @@ void CConnman::ThreadOpenConnections(const std::vector<std::string> connect, Spa
             // skip to next iteration of while loop
             continue;
         }
+
+        // Only a NODE_BLAKE2B peer can fill a persistent outbound slot: any other
+        // is demoted to stale at the handshake and stops counting towards the
+        // target, so prefer one for every slot of it. The extra peers opened past
+        // the target are the same two types, and one without the bit is refused
+        // outright there because the target is full, so prefer one for those too.
+        const bool prefer_blake2b{conn_type == ConnectionType::OUTBOUND_FULL_RELAY || conn_type == ConnectionType::BLOCK_RELAY};
+        // Falling back to a peer without it after enough tries is what bootstraps
+        // a node that can find none, but that only helps while the peer would be
+        // kept: once it would be dropped at the handshake instead, we would
+        // reconnect to the network twice a second for nothing.
+        const bool blake2b_required{prefer_blake2b && !m_msgproc->CanTolerateStaleOutbound(conn_type)};
 
         addrman.ResolveCollisions();
 
@@ -2972,8 +3034,11 @@ void CConnman::ThreadOpenConnections(const std::vector<std::string> connect, Spa
                 continue;
             }
 
-            // only consider very recently tried nodes after 30 failed attempts
-            if (current_time - addr_last_try < 10min && nTries < 30) {
+            // only consider very recently tried nodes after 30 failed attempts,
+            // unless we need NODE_BLAKE2B: an address that claims it but never
+            // completes a handshake is never corrected by SetServices, so
+            // relaxing this would re-dial it every pass
+            if (current_time - addr_last_try < 10min && (nTries < 30 || blake2b_required)) {
                 continue;
             }
 
@@ -2986,15 +3051,7 @@ void CConnman::ThreadOpenConnections(const std::vector<std::string> connect, Spa
                 continue;
             }
 
-            // Prefer NODE_BLAKE2B peers for the first outbound-full-relay slots
-            // so the node quickly has peers that can serve the header chain past
-            // the hard fork. #368 demotes any non-BLAKE2B full-outbound peer to
-            // stale, so nOutboundFullRelay already counts only fork-capable ones.
-            // Fall back to any desirable peer after enough tries so a node that
-            // cannot yet find one still bootstraps.
-            if (conn_type == ConnectionType::OUTBOUND_FULL_RELAY &&
-                nOutboundFullRelay < SEED_OUTBOUND_CONNECTION_THRESHOLD &&
-                !(addr.nServices & NODE_BLAKE2B) && nTries < 30) {
+            if (prefer_blake2b && !(addr.nServices & NODE_BLAKE2B) && (nTries < 30 || blake2b_required)) {
                 continue;
             }
 
@@ -3016,6 +3073,12 @@ void CConnman::ThreadOpenConnections(const std::vector<std::string> connect, Spa
 
             addrConnect = addr;
             break;
+        }
+
+        // A pass that missed may only have been unlucky, so wait only while
+        // addrman holds no NODE_BLAKE2B address at all.
+        if (blake2b_required && !addrConnect.IsValid() && nTries > 100 && addrman.CountAddr(NODE_BLAKE2B, 1) == 0) {
+            next_blake2b_search = now + BLAKE2B_SEARCH_INTERVAL;
         }
 
         if (addrConnect.IsValid()) {
@@ -4006,6 +4069,7 @@ CNode::CNode(NodeId idIn,
       m_addr_name{addrNameIn.empty() ? addr.ToStringAddrPort() : addrNameIn},
       m_dest(addrNameIn),
       m_inbound_onion{inbound_onion},
+      m_inbound_onion_assumed{inbound_onion && node_opts.inbound_onion_assumed},
       m_prefer_evict{node_opts.prefer_evict},
       m_forced_inbound{node_opts.forced_inbound},
       nKeyedNetGroup{nKeyedNetGroupIn},
@@ -4095,7 +4159,10 @@ void CConnman::PushMessage(CNode* pnode, CSerializedNetMsg&& msg)
 
         // Update memory usage of send buffer.
         pnode->m_send_memusage += msg.GetMemoryUsage();
-        if (pnode->m_send_memusage + pnode->m_transport->GetSendMemoryUsage() > nSendBufferMaxSize) pnode->fPauseSend = true;
+        if (pnode->m_send_memusage + pnode->m_transport->GetSendMemoryUsage() > nSendBufferMaxSize && !pnode->fPauseSend) {
+            pnode->m_pause_send_since = GetTime<std::chrono::seconds>();
+            pnode->fPauseSend = true;
+        }
         // Move message to vSendMsg queue.
         pnode->vSendMsg.push_back(std::move(msg));
 

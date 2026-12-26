@@ -82,7 +82,7 @@ struct BlockInfo {
     const uint256* prev_hash = nullptr;
     int height = -1;
     int file_number = -1;
-    unsigned data_pos = 0;
+    uint64_t data_pos = 0;
     const CBlock* data = nullptr;
     const CBlockUndo* undo_data = nullptr;
     // The maximum time in the chain up to and including this block.
@@ -143,6 +143,14 @@ public:
     //! Check that the block is available on disk (i.e. has not been
     //! pruned), and contains transactions.
     virtual bool haveBlockOnDisk(int height) = 0;
+
+    //! Number of blocks policy requires a coinbase output to be buried under
+    //! before the wallet should treat it as spendable. An unknown block uses the long depth.
+    virtual int coinbaseMaturity(const uint256& block_hash = {}) = 0;
+
+    //! Upper bound for coinbase policy maturity, from immutable network parameters.
+    //! Does not acquire cs_main or look up a block.
+    virtual int maxCoinbaseMaturity() = 0;
 
     virtual bool pruneLockExists(const std::string& name) const = 0;
     virtual bool updatePruneLock(const std::string& name, const node::PruneLockInfo& lock_info, bool sync=false) = 0;

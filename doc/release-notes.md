@@ -1,9 +1,8 @@
-Bitcoin Knots version 29.4.1.knots20260508 is now available from:
+Bitcoin Knots version 29.5.1.knots20260508 is now available from:
 
-  <https://bitcoinknots.org/files/29.x/29.4.1.knots20260508/>
+  <https://bitcoinknots.org/files/29.x/29.5.1.knots20260508/>
 
-This release includes mitigation of the ongoing attack on the network, as well
-as a few improvements to spam filters.
+This release includes various bug fixes and spam filter improvements.
 
 Please report bugs using the issue tracker at GitHub:
 
@@ -24,10 +23,6 @@ or `bitcoind`/`bitcoin-qt` (on Linux).
 Upgrading directly from very old versions of Bitcoin Core or Knots is possible,
 but it might take some time if the data directory needs to be migrated. Old
 wallet versions of Bitcoin Knots are generally supported.
-
-If your node was old, pruned, and followed invalid blocks, your node may need
-to re-sync the blockchain from scratch. You will be asked at startup if this
-is necessary.
 
 Compatibility
 ==============
@@ -50,112 +45,91 @@ Due to disruption of the shared Bitcoin Transifex repository, this release
 still does not include updated translations, and Bitcoin Knots may be unable
 to do so until/unless that is resolved.
 
-Attack Mitigation
-=================
-
-On August 8th, most former miners abandoned Bitcoin en masse and together with
-other bad actors have been falsely promoting a new altcoin as "Bitcoin". This
-is the biggest attack on the Bitcoin network to date, and brought the network
-to a crawl.
-
-Mitigating this attack unfortunately requires a backward-incompatible protocol
-change, included in this release. It has been 13 years since the last such
-change, and several other security issues had been deferred; where practical,
-those have also been fixed at the same time.
-
-These changes are included:
-- Fix poison blocks (CVE-2013-2292)
-- Fix unintentional fees (CVE-2020-14199)
-- Fix block tx count mutation (CVE-2017-12842)
-- Fix for block withholding attacks
-- Minor changes to BIP110 (Reduced Data Temporary Softfork) activation/expiry
-- Temporary 800 kWU block weight limit (approximately 300kB in size)
-- BLAKE2b proof-of-work algorithm (mitigates ongoing attack)
-- Efficiency improvements for mining hardware
-- Future-proofing for merge mined sidechains
-- Future-proofing for 40-bit block times
-
-Note that other software, such as third-party wallets, may require upgrades to
-remain compatible.
-
-If you intend to sell, gift, or spend fake “bitcoins” on the new altcoin
-launched by former miners, you should ensure your wallet supports the new
-SIGHASH_UNIFIED signature format and re-send your bitcoins to yourself using
-it first (the usual cautions on waiting for the transaction to confirm are
-applicable).
-
-For more information, please visit:
-
-  <https://bitcoinknots.org/learn/2026-blake2b>
-
 Notable changes
 ===============
 
-- The `rejecttokens` spam filter has been enabled by default, and now also
-  detects Counterparty transactions.
+Security
+--------
 
-- The `getblockheader` and `getblock` RPC methods now additionally include new
-  block headers: "txcount" (present only when known, replaces the deprecated
-  "nTx" key), "header_version", "nonce2", "nonce3", "extranonce",
-  "time_offset", "header_flags", "xor_key", "xor_key_mask_clear_bits", and
-  "mm_rhs".
+- CVE-2026-117348 has been fixed: A peer could stall a node, stopping it from
+  processing blocks and transactions for a time, by repeatedly announcing an
+  orphan transaction with many missing parents. (#35878)
 
-### Validation
+- On systems with `-walletnotify` configured, an authenticated RPC caller
+  allowed to create wallets could execute arbitrary commands as the node
+  process account by crafting a wallet name with regex replacement
+  characters. Wallet notification placeholder replacement now treats wallet
+  names literally. (#36048)
 
-- knots#357 Consensus: Unified opt-in sighash for all transaction types
-- knots#358 Consensus: Activate RDTS at the PoW-change hardfork (flag day)
-- knots#359 Hardfork: New BLAKE2b proof-of-work algorithm
-- knots#360 validation: check the block index after InvalidateBlock repairs it
-- knots#385 HARDFORK: BLAKE2b Parameters (Mainnet & Testnet4)
+Policy
+------
+
+- Out of range values for several policy options (`bytespersigop`,
+  `bytespersigopstrict`, `maxscriptsize`, `limitancestorsize`, and
+  `limitdescendantsize`) will now error at startup. (knots#298)
+
+- Keys now count toward the datacarrier limit unless signatures are actually
+  verified against them, so decoy keys can no longer carry data past the limit.
+  (knots#470)
+
+RPC
+---
+
+- `testmempoolaccept` and `submitpackage` now correctly apply the
+  `spkreuse=conflict` policy. (knots#514)
+
+### Policy and spam filters
+
+- knots#298 Bugfix: Check bounds of bytespersigop[strict], maxscriptsize, and limit{ancestor,descendant}size params
+- knots#470 policy: credit a pubkey only when a signature verified against it
+- knots#514 policy: Reject script reuse between transactions submitted as one package
 
 ### Net
 
-- knots#368 p2p: Prefer NODE_BLAKE2B peers instead of NODE_REDUCED_DATA
-- knots#375 net: add Léo Haf testnet4 seed
-- knots#386 net: base DNS-seed cadence on NODE_BLAKE2B peer count
+- #35878 net_processing: process unique tx INVs only
+- knots#502 net: Let feelers through while stale peers hold the outbound target
+- knots#508 torcontrol: Reap launched Tor processes and back off between launches
 
-### Policy
+### Wallet
 
-- knots#349 policy: reject Counterparty messages under -rejecttokens
-- knots#354 defaults: Enable rejecttokens by default
+- #34358 wallet: fix removeprunedfunds bug with conflicting transactions
+- #36048 util: keep wallet names literal in notification commands
+- #36339 wallet: avoid int overflow in listtransactions
 
 ### GUI
 
-- knots#377 qt: Fix MSVC C4305 in MempoolStats::drawChart
+- gui#944 Fix out-of-bounds read in RPCParseCommandLine on empty command
 
 ### RPC
 
-- knots#363 rpc: expose v2 header fields in blockheaderToJSON
+- #20551 rpc: Refuse inbound as an addnode connection type
 
 ### Misc
 
-- knots#362 Remove the RDTS consent requirement
+- #36286 crypto: Fix MuHash3072 division by itself
+- knots#520 Refactor: Split BIP110 rules into individual flags
+
+### Tests
+
+- knots#513 test: fix a feeler race in p2p_blake2b_outbound_slots case E
+- knots#509 End testnet4 long_coinbase_maturity at block 154801 instead of 158111
 
 Credits
 =======
 
 Thanks to everyone who directly contributed to this release:
 
-- AcesHigh70
-- Bill Cox
-- Chris Guida
-- Christian Heimes
-- CodesInChaos
-- Frank Denis
-- Hodlinator
-- Jason A. Donenfeld
+- 2rdzy
+- Fabian Jahr
+- Gregory Sanders
 - Jason Sopko
-- JP Aumasson
-- Kai Köhne
+- Josiah Glosson
+- Kanan
 - Kyle Santiago
-- Léo Haf
+- Lionel Wardhaugh
 - Lőrinc
 - Luke Dashjr
-- Mangix
-- mjvk
-- Pádraig Brady
-- Philip D'Ath
-- Samuel Neves
-
-As well as to the rest of the community for your patience and support as we
-mitigate the biggest attack on Bitcoin in history.
+- MarcoFalke
+- Martin Zumsande
+- Sayed Nabhan
+- Rob Hamilton

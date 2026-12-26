@@ -7,6 +7,7 @@
 #include <test/data/script_tests.json.h>
 #include <test/data/bip341_wallet_vectors.json.h>
 
+#include <coins.h>
 #include <common/system.h>
 #include <core_io.h>
 #include <key.h>
@@ -1624,9 +1625,65 @@ BOOST_AUTO_TEST_CASE(script_HasValidOps)
     BOOST_CHECK(!script.HasValidOps());
 }
 
-static std::string DatacarrierBytesStr(const CScript &script, const size_t remaining_outputs = 0) {
-    auto dcb = script.DatacarrierBytes(remaining_outputs);
+static std::string DatacarrierBytesStr(const CScript &script, const size_t remaining_outputs = 0, const bool dead_branches = true) {
+    auto dcb = script.DatacarrierBytes(remaining_outputs, nullptr, dead_branches);
     return strprintf("%s+%s", dcb.first, dcb.second);
+}
+
+static std::string DatacarrierBytesStr(const CScript& script, const CScriptWitness& witness)
+{
+    auto dcb = script.DatacarrierBytes(0, &witness);
+    return strprintf("%s+%s", dcb.first, dcb.second);
+}
+
+/** <m> <pubkey>*n <n> OP_CHECKMULTISIG, with distinct keys of the given size. */
+static CScript MultisigScript(const int m, const int n, const size_t key_size = 33)
+{
+    // CScript's operator<< encodes an int above 16 as a minimal push, as a real multisig does.
+    CScript script{CScript() << m};
+    for (int i{0}; i < n; ++i) {
+        script << std::vector<unsigned char>(key_size, i + 1);
+    }
+    return script << n << OP_CHECKMULTISIG;
+}
+
+/** A witness offering sigs signatures, as a spend of the given script would. */
+static CScriptWitness MultisigWitness(const int sigs, const CScript& script)
+{
+    CScriptWitness witness;
+    witness.stack.emplace_back(); // the CHECKMULTISIG dummy
+    for (int i{0}; i < sigs; ++i) {
+        witness.stack.emplace_back(72, i + 1);
+    }
+    witness.stack.emplace_back(script.begin(), script.end());
+    return witness;
+}
+
+/** <pubkey> OP_CHECKSIG (<pubkey> OP_CHECKSIGADD)*(n-1) <k> OP_NUMEQUAL, tapscript's k-of-n. */
+static CScript MultiAScript(const int k, const int n, const size_t key_size = 32,
+                            const opcodetype terminator = OP_NUMEQUAL)
+{
+    CScript script{CScript() << std::vector<unsigned char>(key_size, 1) << OP_CHECKSIG};
+    for (int i{1}; i < n; ++i) {
+        script << std::vector<unsigned char>(key_size, static_cast<unsigned char>(i + 1)) << OP_CHECKSIGADD;
+    }
+    return script << k << terminator;
+}
+
+/** A tapscript witness offering sigs signatures, as a spend of the given k-of-n would. */
+static CScriptWitness TapscriptWitness(const int sigs, const int n, const CScript& script)
+{
+    CScriptWitness witness;
+    // A key the spend does not sign for leaves an empty stack item in place of its signature.
+    for (int i{0}; i < n - sigs; ++i) {
+        witness.stack.emplace_back();
+    }
+    for (int i{0}; i < sigs; ++i) {
+        witness.stack.emplace_back(64, i + 1); // a BIP340 signature, which carries no sighash byte
+    }
+    witness.stack.emplace_back(script.begin(), script.end());
+    witness.stack.emplace_back(33, 0xc0); // the control block of a depth zero taproot leaf
+    return witness;
 }
 
 BOOST_AUTO_TEST_CASE(script_DataCarrierBytes)
@@ -1651,6 +1708,10 @@ BOOST_AUTO_TEST_CASE(script_DataCarrierBytes)
     BOOST_CHECK_EQUAL("0+6", DatacarrierBytesStr(CScript() << OP_FALSE << OP_IF << OP_TRUE << OP_IF << OP_ENDIF << OP_ENDIF));
     // pushing then immediately dropping is data: length(1), zero(11), OP_DROP
     BOOST_CHECK_EQUAL("0+13", DatacarrierBytesStr(CScript() << zeros(11) << OP_DROP));
+    // bare/BIP-110 envelope: a run of pushes balanced by OP_2DROP is all data
+    BOOST_CHECK_EQUAL("0+25", DatacarrierBytesStr(CScript() << zeros(11) << zeros(11) << OP_2DROP));
+    // pushnums interleaved in the run don't strand earlier pushes: 12 + 1 (OP_7) + 12 + 1 (OP_2DROP)
+    BOOST_CHECK_EQUAL("0+26", DatacarrierBytesStr(CScript() << zeros(11) << OP_7 << zeros(11) << OP_2DROP));
     // OLGA data obfuscated as p2wsh
     const auto olga_header = CScript() << OP_0 << "003e7374616d703a000000000000000000000000000000000000000000000000"_hex;
     BOOST_CHECK_EQUAL("0+82", DatacarrierBytesStr(olga_header, 2));
@@ -1658,6 +1719,773 @@ BOOST_AUTO_TEST_CASE(script_DataCarrierBytes)
     BOOST_CHECK_EQUAL("0+0", DatacarrierBytesStr(olga_header, 1));
     // OGLA with extra outputs still is OLGA
     BOOST_CHECK_EQUAL("0+82", DatacarrierBytesStr(olga_header, 3));
+
+    // A dead branch guarded by a true constant before OP_NOTIF is data, the
+    // mirror of the OP_FALSE OP_IF envelope above (JXL-n-hide witness shape).
+    BOOST_CHECK_EQUAL("0+4", DatacarrierBytesStr(CScript() << OP_1 << OP_NOTIF << OP_7 << OP_ENDIF));
+    BOOST_CHECK_EQUAL("0+4", DatacarrierBytesStr(CScript() << OP_16 << OP_NOTIF << OP_7 << OP_ENDIF));
+    // Empty dead branch counts its span, same as OP_FALSE OP_IF OP_ENDIF.
+    BOOST_CHECK_EQUAL("0+3", DatacarrierBytesStr(CScript() << OP_TRUE << OP_NOTIF << OP_ENDIF));
+    // A live branch is not data: false before OP_NOTIF, or true before OP_IF.
+    BOOST_CHECK_EQUAL("0+0", DatacarrierBytesStr(CScript() << OP_0 << OP_NOTIF << OP_7 << OP_ENDIF));
+    BOOST_CHECK_EQUAL("0+0", DatacarrierBytesStr(CScript() << OP_1 << OP_IF << OP_7 << OP_ENDIF));
+    // A guard that depends on the witness or a signature is not counted: this
+    // is how spendable scripts branch (Lightning, miniscript)
+    BOOST_CHECK_EQUAL("0+0", DatacarrierBytesStr(CScript() << OP_DUP << OP_IF << OP_7 << OP_ENDIF));
+    BOOST_CHECK_EQUAL("0+0", DatacarrierBytesStr(CScript() << OP_SIZE << 32 << OP_EQUAL << OP_NOTIF << OP_7 << OP_ENDIF));
+    BOOST_CHECK_EQUAL("0+0", DatacarrierBytesStr(CScript() << OP_1 << OP_CHECKSIG << OP_NOTIF << OP_7 << OP_ENDIF));
+    // A guard that constants decide is counted however it is computed
+    BOOST_CHECK_EQUAL("0+4", DatacarrierBytesStr(CScript() << OP_1 << OP_NOP << OP_NOTIF << OP_7 << OP_ENDIF));
+    BOOST_CHECK_EQUAL("0+4", DatacarrierBytesStr(CScript() << OP_1 << OP_DUP << OP_DROP << OP_NOTIF << OP_7 << OP_ENDIF));
+    BOOST_CHECK_EQUAL("0+4", DatacarrierBytesStr(CScript() << OP_1 << OP_TOALTSTACK << OP_FROMALTSTACK << OP_NOTIF << OP_7 << OP_ENDIF));
+    BOOST_CHECK_EQUAL("0+4", DatacarrierBytesStr(CScript() << OP_1 << OP_2 << OP_EQUAL << OP_IF << OP_7 << OP_ENDIF));
+    BOOST_CHECK_EQUAL("0+0", DatacarrierBytesStr(CScript() << OP_1 << OP_1 << OP_EQUAL << OP_IF << OP_7 << OP_ENDIF));
+    BOOST_CHECK_EQUAL("0+4", DatacarrierBytesStr(CScript() << OP_2 << OP_3 << OP_ADD << OP_5 << OP_NUMNOTEQUAL << OP_IF << OP_7 << OP_ENDIF));
+    BOOST_CHECK_EQUAL("0+4", DatacarrierBytesStr(CScript() << OP_1 << OP_16 << OP_CHECKSEQUENCEVERIFY << OP_DROP << OP_NOTIF << OP_7 << OP_ENDIF));
+    // A constant pushed before a witness-dependent conditional is still known inside it
+    BOOST_CHECK_EQUAL("0+4", DatacarrierBytesStr(CScript() << OP_DUP << OP_IF << OP_1 << OP_NOTIF << OP_7 << OP_ENDIF << OP_ENDIF));
+    // Lightning scripts (BOLT 3) count nothing
+    const std::vector<unsigned char> key(33, 0x02), hash(20, 0x11);
+    const CScript to_local{CScript() << OP_IF << key << OP_ELSE << 144 << OP_CHECKSEQUENCEVERIFY << OP_DROP << key << OP_ENDIF << OP_CHECKSIG};
+    BOOST_CHECK_EQUAL("0+0", DatacarrierBytesStr(to_local));
+    const CScript offered_htlc{CScript() << OP_DUP << OP_HASH160 << hash << OP_EQUAL << OP_IF << OP_CHECKSIG << OP_ELSE << key << OP_SWAP
+        << OP_SIZE << 32 << OP_EQUAL << OP_NOTIF << OP_DROP << 2 << OP_SWAP << key << 2 << OP_CHECKMULTISIG << OP_ELSE << OP_HASH160
+        << hash << OP_EQUALVERIFY << OP_CHECKSIG << OP_ENDIF << OP_ENDIF};
+    BOOST_CHECK_EQUAL("0+0", DatacarrierBytesStr(offered_htlc));
+    const CScript anchor{CScript() << key << OP_CHECKSIG << OP_IFDUP << OP_NOTIF << OP_16 << OP_CHECKSEQUENCEVERIFY << OP_ENDIF};
+    BOOST_CHECK_EQUAL("0+0", DatacarrierBytesStr(anchor));
+    // The guard can be a data push, judged by its value: a zero push is false
+    // (dead OP_IF), a one push is true (dead OP_NOTIF); the reverse is live.
+    BOOST_CHECK_EQUAL("0+4", DatacarrierBytesStr(CScript() << "00"_hex << OP_IF << OP_7 << OP_ENDIF));
+    BOOST_CHECK_EQUAL("0+4", DatacarrierBytesStr(CScript() << "01"_hex << OP_NOTIF << OP_7 << OP_ENDIF));
+    BOOST_CHECK_EQUAL("0+0", DatacarrierBytesStr(CScript() << "01"_hex << OP_IF << OP_7 << OP_ENDIF));
+    // The witness script shape from JXL-n-hide tx 23e8f946...: OP_1 OP_NOTIF,
+    // six 255-byte pushes, OP_ENDIF OP_1. The whole dead branch is counted.
+    CScript jxl_witness = CScript() << OP_1 << OP_NOTIF;
+    for (int i = 0; i < 6; ++i) jxl_witness << std::vector<unsigned char>(255, 0xab);
+    jxl_witness << OP_ENDIF << OP_1;
+    BOOST_CHECK_EQUAL("0+1545", DatacarrierBytesStr(jxl_witness));
+
+    // OP_ELSE switches between the counted and the live part: the live else of
+    // a dead branch is not data, and the dead else of a live one is
+    BOOST_CHECK_EQUAL("0+3", DatacarrierBytesStr(CScript() << OP_0 << OP_IF << OP_7 << OP_ELSE << OP_8 << OP_ENDIF));
+    BOOST_CHECK_EQUAL("0+3", DatacarrierBytesStr(CScript() << OP_1 << OP_IF << OP_7 << OP_ELSE << OP_8 << OP_ENDIF));
+    BOOST_CHECK_EQUAL("0+13", DatacarrierBytesStr(CScript() << OP_1 << OP_IF << OP_ELSE << zeros(10) << OP_ENDIF));
+    BOOST_CHECK_EQUAL("0+13", DatacarrierBytesStr(CScript() << OP_0 << OP_NOTIF << OP_ELSE << zeros(10) << OP_ENDIF));
+    BOOST_CHECK_EQUAL("0+0", DatacarrierBytesStr(CScript() << OP_DUP << OP_IF << OP_7 << OP_ELSE << OP_8 << OP_ENDIF));
+    // Repeated OP_ELSE keeps toggling, as the interpreter does
+    BOOST_CHECK_EQUAL("0+6", DatacarrierBytesStr(CScript() << OP_0 << OP_IF << OP_7 << OP_ELSE << OP_8 << OP_ELSE << OP_9 << OP_ENDIF));
+    // A dead branch nested in a live else is found
+    BOOST_CHECK_EQUAL("0+4", DatacarrierBytesStr(CScript() << OP_DUP << OP_IF << OP_ELSE << OP_0 << OP_IF << OP_7 << OP_ENDIF << OP_ENDIF));
+
+    // With -rejectdeadbranches=0 only the OP_FALSE OP_IF envelope counts, as before, through its OP_ENDIF
+    BOOST_CHECK_EQUAL("0+0", DatacarrierBytesStr(jxl_witness, 0, false));
+    BOOST_CHECK_EQUAL("0+0", DatacarrierBytesStr(CScript() << OP_1 << OP_NOTIF << OP_7 << OP_ENDIF, 0, false));
+    BOOST_CHECK_EQUAL("0+0", DatacarrierBytesStr(CScript() << "00"_hex << OP_IF << OP_7 << OP_ENDIF, 0, false));
+    BOOST_CHECK_EQUAL("0+4", DatacarrierBytesStr(CScript() << OP_FALSE << OP_IF << OP_7 << OP_ENDIF, 0, false));
+    BOOST_CHECK_EQUAL("0+13", DatacarrierBytesStr(CScript() << zeros(11) << OP_DROP, 0, false));
+    BOOST_CHECK_EQUAL("0+6", DatacarrierBytesStr(CScript() << OP_0 << OP_IF << OP_7 << OP_ELSE << OP_8 << OP_ENDIF, 0, false));
+    BOOST_CHECK_EQUAL("0+0", DatacarrierBytesStr(CScript() << OP_1 << OP_IF << OP_ELSE << zeros(10) << OP_ENDIF, 0, false));
+
+    // OP_ROLL may move at most four items per byte of the script. Past that a roll forgets
+    // what is known instead, and a guard after it is still followed
+    const CScript dead_tail = CScript() << OP_1 << OP_NOTIF << OP_7 << OP_ENDIF;
+    const auto deep_rolls = [&](int rolls) {
+        CScript s;
+        for (int i{0}; i < 999; ++i) s << OP_1;
+        for (int i{0}; i < rolls; ++i) s << CScriptNum{998} << OP_ROLL;
+        s.insert(s.end(), dead_tail.begin(), dead_tail.end());
+        return s;
+    };
+    BOOST_CHECK_EQUAL("0+4", DatacarrierBytesStr(deep_rolls(1)));
+    BOOST_CHECK_EQUAL("0+4", DatacarrierBytesStr(deep_rolls(10)));
+}
+
+BOOST_AUTO_TEST_CASE(script_DataCarrierBytes_unproven_pubkeys)
+{
+    using zeros = std::vector<unsigned char>;
+
+    // A key a signature is offered for is a spending condition, not data
+    BOOST_CHECK_EQUAL("0+0", DatacarrierBytesStr(CScript() << zeros(33) << OP_CHECKSIG));
+    // Ordinary multisig is charged nothing, however wide, because the budget is per transaction
+    // and any per-input charge would accumulate across the inputs of a real spend
+    BOOST_CHECK_EQUAL("0+0", DatacarrierBytesStr(MultisigScript(2, 3)));
+    BOOST_CHECK_EQUAL("0+0", DatacarrierBytesStr(MultisigScript(3, 5)));
+    BOOST_CHECK_EQUAL("0+0", DatacarrierBytesStr(MultisigScript(1, 3)));
+    BOOST_CHECK_EQUAL("0+0", DatacarrierBytesStr(MultisigScript(2, 5)));
+    BOOST_CHECK_EQUAL("0+0", DatacarrierBytesStr(MultisigScript(2, 6)));
+    BOOST_CHECK_EQUAL("0+0", DatacarrierBytesStr(MultisigScript(3, 9)));
+    BOOST_CHECK_EQUAL("0+0", DatacarrierBytesStr(MultisigScript(11, 15)));
+    // Above 16 the key count is a minimal one byte push rather than an OP_N, and still counts
+    BOOST_CHECK_EQUAL("0+0", DatacarrierBytesStr(MultisigScript(17, 20)));
+    BOOST_CHECK_EQUAL("0+0", DatacarrierBytesStr(MultisigScript(20, 20)));
+    BOOST_CHECK_EQUAL("0+0", DatacarrierBytesStr(MultisigScript(19, 20)));
+    // The boundary: eleven keys behind one signature is free, twelve starts paying
+    BOOST_CHECK_EQUAL("0+0", DatacarrierBytesStr(MultisigScript(1, 11)));
+    BOOST_CHECK_EQUAL("33+0", DatacarrierBytesStr(MultisigScript(1, 12)));
+    BOOST_CHECK_EQUAL("132+0", DatacarrierBytesStr(MultisigScript(1, 15)));
+    // Uncompressed keys carry no more payload, so they are charged the same
+    BOOST_CHECK_EQUAL("132+0", DatacarrierBytesStr(MultisigScript(1, 15, 65)));
+
+    // Naming signatures the spend does not offer earns nothing: OP_CHECKSIG in a branch that
+    // never runs would otherwise buy off the whole count for one byte each
+    CScript evasion{MultisigScript(1, 15)};
+    evasion << OP_IF << OP_1 << OP_ELSE;
+    for (int i{0}; i < 15; ++i) {
+        evasion << OP_CHECKSIG;
+    }
+    evasion << OP_ENDIF;
+    BOOST_CHECK_EQUAL("0+0", DatacarrierBytesStr(evasion));
+    BOOST_CHECK_EQUAL("132+0", DatacarrierBytesStr(evasion, MultisigWitness(1, evasion)));
+    // A real 11-of-15 spend is charged nothing whether or not the witness is seen
+    const CScript multisig{MultisigScript(11, 15)};
+    BOOST_CHECK_EQUAL("0+0", DatacarrierBytesStr(multisig, MultisigWitness(11, multisig)));
+    // An empty witness means the signatures are elsewhere (P2SH), so the script is believed
+    BOOST_CHECK_EQUAL("0+0", DatacarrierBytesStr(multisig, CScriptWitness()));
+    // The witnessScript itself is not a signature, however close to one in size
+    BOOST_CHECK_EQUAL("165+0", DatacarrierBytesStr(MultisigScript(1, 15), MultisigWitness(0, MultisigScript(1, 15))));
+    // ... whereas offering one signature for the same script leaves fourteen keys unproven
+    BOOST_CHECK_EQUAL("132+0", DatacarrierBytesStr(multisig, MultisigWitness(1, multisig)));
+
+    // Breaking the key run forfeits the m credit rather than earning one
+    CScript padded{CScript() << OP_1};
+    for (int i{0}; i < 15; ++i) {
+        padded << zeros(33) << OP_NOP;
+    }
+    padded << CScript::EncodeOP_N(15) << OP_CHECKMULTISIG;
+    BOOST_CHECK_EQUAL("165+0", DatacarrierBytesStr(padded));
+
+    // A dropped key is already counted as dropped data; it is not charged twice
+    BOOST_CHECK_EQUAL("0+35", DatacarrierBytesStr(CScript() << zeros(33) << OP_DROP));
+    // A drop balancing the run discounts every key in it, whatever sits at the end of the run
+    BOOST_CHECK_EQUAL("0+105", DatacarrierBytesStr(CScript() << zeros(33) << zeros(33) << zeros(33) << 20 << OP_DROP));
+    BOOST_CHECK_EQUAL("0+36", DatacarrierBytesStr(CScript() << zeros(33) << OP_1 << OP_DROP));
+    // Keys inside an OP_FALSE OP_IF envelope are counted with the envelope, once
+    BOOST_CHECK_EQUAL("0+37", DatacarrierBytesStr(CScript() << OP_FALSE << OP_IF << zeros(33) << OP_ENDIF));
+    // An envelope that never closes is counted by neither rule. It cannot execute, so it is
+    // unspendable as a witness or redeem script and nonstandard as a scriptPubKey.
+    BOOST_CHECK_EQUAL("0+0", DatacarrierBytesStr(CScript() << OP_FALSE << OP_IF << zeros(33)
+                                                           << zeros(33) << zeros(33)));
+    // A bare envelope carries no pubkeys at all, so this rule must charge nothing for it
+    BOOST_CHECK_EQUAL("0+90", DatacarrierBytesStr(CScript() << std::vector<unsigned char>{'o', 'r', 'd'}
+                                                            << zeros(83) << OP_2DROP << OP_1));
+    // A run of keys balanced by drops is counted as dropped data, so it is not charged again
+    BOOST_CHECK_EQUAL("0+171", DatacarrierBytesStr(CScript() << zeros(33) << zeros(33) << zeros(33)
+                                                             << zeros(33) << zeros(33)
+                                                             << OP_2DROP << OP_2DROP << OP_DROP));
+}
+
+BOOST_AUTO_TEST_CASE(script_DataCarrierBytes_odd_key_slots)
+{
+    using zeros = std::vector<unsigned char>;
+    const zeros key(33, 2);
+    // 1-of-15 with the signing key last: consensus never examines the 14 slots before it, so they
+    // take any push. Each odd push counts in full.
+    auto slots = [&](const size_t size, const opcodetype between = OP_INVALIDOPCODE) {
+        CScript script{CScript() << OP_1};
+        for (int i{0}; i < 14; ++i) {
+            script << zeros(size);
+            if (between != OP_INVALIDOPCODE) script << between;
+        }
+        return script << key << CScript::EncodeOP_N(15) << OP_CHECKMULTISIG;
+    };
+    BOOST_CHECK_EQUAL("518+0", DatacarrierBytesStr(slots(37)));
+    BOOST_CHECK_EQUAL("1400+0", DatacarrierBytesStr(slots(100)));
+    BOOST_CHECK_EQUAL("518+0", DatacarrierBytesStr(slots(37), MultisigWitness(1, slots(37))));
+    // No way of writing the multisig hides them: a computed key count, or a no-op between the slots
+    {
+        CScript computed{CScript() << OP_1};
+        for (int i{0}; i < 14; ++i) computed << zeros(37);
+        computed << key << OP_8 << OP_7 << OP_ADD << OP_CHECKMULTISIG;
+        BOOST_CHECK_EQUAL("518+0", DatacarrierBytesStr(computed));
+    }
+    BOOST_CHECK_EQUAL("518+0", DatacarrierBytesStr(slots(37, OP_NOP)));
+    // Slots shorter than 6 bytes count too, since another push follows each of them, even across
+    // no-ops. Any other opcode after them leaves them alone, as a timelock check does.
+    BOOST_CHECK_EQUAL("70+0", DatacarrierBytesStr(slots(5)));
+    BOOST_CHECK_EQUAL("14+0", DatacarrierBytesStr(slots(1)));
+    BOOST_CHECK_EQUAL("70+0", DatacarrierBytesStr(slots(5, OP_NOP)));
+    BOOST_CHECK_EQUAL("70+0", DatacarrierBytesStr(slots(5, OP_CODESEPARATOR)));
+    BOOST_CHECK_EQUAL("70+0", DatacarrierBytesStr(slots(5), MultisigWitness(1, slots(5))));
+    {
+        CScript computed{CScript() << OP_1};
+        for (int i{0}; i < 14; ++i) computed << zeros(5);
+        computed << key << OP_8 << OP_7 << OP_ADD << OP_CHECKMULTISIG;
+        BOOST_CHECK_EQUAL("70+0", DatacarrierBytesStr(computed));
+    }
+    BOOST_CHECK_EQUAL("0+0", DatacarrierBytesStr(slots(5, OP_CHECKSEQUENCEVERIFY)));
+    // Real keys among the slots still count past the allowance, and the odd push breaks the
+    // run, so m is not credited
+    {
+        CScript mixed{CScript() << OP_1};
+        for (int i{0}; i < 12; ++i) mixed << key;
+        mixed << zeros(37) << key << CScript::EncodeOP_N(14) << OP_CHECKMULTISIG;
+        BOOST_CHECK_EQUAL("136+0", DatacarrierBytesStr(mixed));
+    }
+    // A 32 byte push in a slot is no key there either
+    BOOST_CHECK_EQUAL("448+0", DatacarrierBytesStr(slots(32)));
+
+    // What real multisig scripts carry besides keys is left alone
+    // ... a hash lock: a digest the size its hash opcode outputs, compared with OP_EQUAL(VERIFY)
+    {
+        CScript htlc{CScript() << OP_HASH160 << zeros(20) << OP_EQUALVERIFY};
+        const CScript multisig{MultisigScript(2, 2)};
+        htlc.insert(htlc.end(), multisig.begin(), multisig.end());
+        BOOST_CHECK_EQUAL("0+0", DatacarrierBytesStr(htlc));
+        CScript sha{CScript() << OP_SHA256 << zeros(32) << OP_EQUAL << OP_NOTIF};
+        sha.insert(sha.end(), multisig.begin(), multisig.end());
+        sha << OP_ENDIF;
+        BOOST_CHECK_EQUAL("0+0", DatacarrierBytesStr(sha));
+    }
+    // ... a tag in an OP_FALSE OP_IF envelope after a 3-of-5, counted once, as the envelope
+    {
+        CScript tagged{MultisigScript(3, 5)};
+        tagged << OP_FALSE << OP_IF << zeros(32) << OP_ENDIF;
+        BOOST_CHECK_EQUAL("0+36", DatacarrierBytesStr(tagged));
+    }
+    // ... a dropped push, counted once, by the drop rule
+    {
+        CScript dropped{CScript() << zeros(32) << OP_DROP};
+        const CScript multisig{MultisigScript(2, 3)};
+        dropped.insert(dropped.end(), multisig.begin(), multisig.end());
+        BOOST_CHECK_EQUAL("0+34", DatacarrierBytesStr(dropped));
+    }
+    // ... numbers, up to the 5 bytes a timelock reads; a 6 byte push is no number
+    {
+        CScript timelocked{MultisigScript(2, 3)};
+        timelocked << OP_NOTIF << zeros(5, 1) << OP_CHECKSEQUENCEVERIFY << OP_ENDIF;
+        BOOST_CHECK_EQUAL("0+0", DatacarrierBytesStr(timelocked));
+        CScript six{MultisigScript(2, 3)};
+        six << OP_NOTIF << zeros(6, 1) << OP_CHECKSEQUENCEVERIFY << OP_ENDIF;
+        BOOST_CHECK_EQUAL("6+0", DatacarrierBytesStr(six));
+    }
+    // ... a timelock number with a multisig after the check, which reads it
+    {
+        CScript timelock_first{CScript() << zeros(3, 1) << OP_CHECKSEQUENCEVERIFY};
+        const CScript multisig{MultisigScript(2, 3)};
+        timelock_first.insert(timelock_first.end(), multisig.begin(), multisig.end());
+        BOOST_CHECK_EQUAL("0+0", DatacarrierBytesStr(timelock_first));
+    }
+    // ... a key count above 16, a one byte push with a key after it
+    BOOST_CHECK_EQUAL("0+0", DatacarrierBytesStr(MultisigScript(17, 20)));
+    // ... uncompressed keys
+    BOOST_CHECK_EQUAL("0+0", DatacarrierBytesStr(MultisigScript(2, 3, 65)));
+    // ... a run of pushes an OP_2DROP balances, counted once, as dropped data
+    {
+        CScript two{CScript() << zeros(20) << zeros(20) << OP_2DROP};
+        const CScript multisig{MultisigScript(2, 3)};
+        two.insert(two.end(), multisig.begin(), multisig.end());
+        BOOST_CHECK_EQUAL("0+43", DatacarrierBytesStr(two));
+        // Short pushes in a dropped run are the drop rule's alone, and one a no-op keeps out of
+        // the run is this rule's
+        CScript short_two{CScript() << zeros(5) << zeros(5) << OP_2DROP};
+        short_two.insert(short_two.end(), multisig.begin(), multisig.end());
+        BOOST_CHECK_EQUAL("0+13", DatacarrierBytesStr(short_two));
+        CScript short_one{CScript() << zeros(5) << zeros(5) << OP_DROP};
+        short_one.insert(short_one.end(), multisig.begin(), multisig.end());
+        BOOST_CHECK_EQUAL("0+13", DatacarrierBytesStr(short_one));
+        CScript short_nop{CScript() << zeros(5) << OP_NOP << zeros(5) << OP_2DROP};
+        short_nop.insert(short_nop.end(), multisig.begin(), multisig.end());
+        BOOST_CHECK_EQUAL("5+7", DatacarrierBytesStr(short_nop));
+    }
+    // OP_EQUAL alone makes no hash lock: a push it compares counts unless a hash opcode of its size
+    // comes before it, so OP_EQUAL OP_DROP cannot carry data past the rule
+    {
+        CScript equal;
+        for (int i{0}; i < 5; ++i) equal << OP_1 << zeros(255) << OP_EQUAL << OP_DROP;
+        const CScript multisig{MultisigScript(1, 1)};
+        equal.insert(equal.end(), multisig.begin(), multisig.end());
+        BOOST_CHECK_EQUAL("1275+0", DatacarrierBytesStr(equal));
+        CScript dup{CScript() << OP_DUP << zeros(20) << OP_EQUALVERIFY};
+        dup.insert(dup.end(), multisig.begin(), multisig.end());
+        BOOST_CHECK_EQUAL("20+0", DatacarrierBytesStr(dup));
+        CScript wrong_size{CScript() << OP_SHA256 << zeros(20) << OP_EQUALVERIFY};
+        wrong_size.insert(wrong_size.end(), multisig.begin(), multisig.end());
+        BOOST_CHECK_EQUAL("20+0", DatacarrierBytesStr(wrong_size));
+    }
+    // OP_CHECKMULTISIGVERIFY makes it a multisig script as OP_CHECKMULTISIG does
+    {
+        CScript verify{CScript() << OP_1};
+        for (int i{0}; i < 14; ++i) verify << zeros(37);
+        verify << key << CScript::EncodeOP_N(15) << OP_CHECKMULTISIGVERIFY << OP_1;
+        BOOST_CHECK_EQUAL("518+0", DatacarrierBytesStr(verify));
+    }
+    // In a witness script 65 bytes is no key either, since segwit policy refuses an uncompressed key
+    // it checks: ten such slots before the signing key count in full. A redeem script may use them.
+    {
+        CScript wide{CScript() << OP_1};
+        for (int i{0}; i < 10; ++i) wide << zeros(65, 4);
+        wide << key << CScript::EncodeOP_N(11) << OP_CHECKMULTISIG;
+        BOOST_CHECK_EQUAL("650+0", DatacarrierBytesStr(wide, MultisigWitness(1, wide)));
+        BOOST_CHECK_EQUAL("0+0", DatacarrierBytesStr(wide));
+        // A P2SH spend passes an empty witness: that is a redeem script, where 65 bytes is a key
+        BOOST_CHECK_EQUAL("0+0", DatacarrierBytesStr(wide, CScriptWitness()));
+    }
+    // A script without OP_CHECKMULTISIG is not this rule's to judge
+    BOOST_CHECK_EQUAL("0+0", DatacarrierBytesStr(CScript() << zeros(37) << zeros(37) << OP_EQUAL));
+    BOOST_CHECK_EQUAL("0+0", DatacarrierBytesStr(CScript() << zeros(5) << zeros(5) << OP_EQUAL));
+}
+
+BOOST_AUTO_TEST_CASE(script_DataCarrierBytes_tapscript_unproven_pubkeys)
+{
+    using zeros = std::vector<unsigned char>;
+
+    // The same payload costs the same whichever way it is written. A 1-of-15 under P2WSH and
+    // the taproot leaf that says the same thing are charged alike, where once the leaf was free
+    BOOST_CHECK_EQUAL("132+0", DatacarrierBytesStr(MultisigScript(1, 15), MultisigWitness(1, MultisigScript(1, 15))));
+    BOOST_CHECK_EQUAL("132+0", DatacarrierBytesStr(MultiAScript(1, 15), TapscriptWitness(1, 15, MultiAScript(1, 15))));
+
+    // An x-only key a signature is offered for is a spending condition, not data
+    BOOST_CHECK_EQUAL("0+0", DatacarrierBytesStr(CScript() << zeros(32) << OP_CHECKSIG));
+    // Ordinary tapscript multisig keeps its spare keys, exactly as OP_CHECKMULTISIG does
+    for (const auto& [k, n] : {std::pair{2, 3}, std::pair{3, 5}, std::pair{1, 2}, std::pair{1, 3},
+                               std::pair{3, 3}, std::pair{5, 5}, std::pair{11, 15}, std::pair{20, 20}}) {
+        const CScript script{MultiAScript(k, n)};
+        BOOST_CHECK_EQUAL(DatacarrierBytesStr(MultisigScript(k, n)),
+                          DatacarrierBytesStr(script, TapscriptWitness(k, n, script)));
+    }
+    // Eleven keys behind one signature are free, as under OP_CHECKMULTISIG; past the tolerance
+    // every further key is payload, however honest the spend that offers it
+    BOOST_CHECK_EQUAL("0+0", DatacarrierBytesStr(MultiAScript(1, 11), TapscriptWitness(1, 11, MultiAScript(1, 11))));
+    BOOST_CHECK_EQUAL("33+0", DatacarrierBytesStr(MultiAScript(1, 12), TapscriptWitness(1, 12, MultiAScript(1, 12))));
+    BOOST_CHECK_EQUAL("66+0", DatacarrierBytesStr(MultiAScript(1, 13), TapscriptWitness(1, 13, MultiAScript(1, 13))));
+    BOOST_CHECK_EQUAL("33+0", DatacarrierBytesStr(MultiAScript(5, 16), TapscriptWitness(5, 16, MultiAScript(5, 16))));
+    for (const auto& [k, n] : {std::pair{1, 11}, std::pair{1, 12}, std::pair{1, 13}, std::pair{5, 16}}) {
+        const CScript script{MultiAScript(k, n)};
+        BOOST_CHECK_EQUAL(DatacarrierBytesStr(MultisigScript(k, n), MultisigWitness(k, MultisigScript(k, n))),
+                          DatacarrierBytesStr(script, TapscriptWitness(k, n, script)));
+    }
+    // Above 16 the key count is a minimal push rather than an OP_N, and still counts. A leaf may
+    // hold far more keys than OP_CHECKMULTISIG, so it is read up to MAX_PUBKEYS_PER_MULTI_A
+    BOOST_CHECK_EQUAL("33+0", DatacarrierBytesStr(MultiAScript(17, 28), TapscriptWitness(17, 28, MultiAScript(17, 28))));
+    // From 128 the minimal push carries a zero high byte to keep the sign clear, as in 80 00
+    for (const int k : {127, 128, 255, 256}) {
+        const CScript script{MultiAScript(k, k + 2)};
+        BOOST_CHECK_EQUAL("0+0", DatacarrierBytesStr(script, TapscriptWitness(k, k + 2, script)));
+    }
+    // ... while a zero high byte nothing needs is not minimal, and forfeits the credit
+    CScript non_minimal{CScript() << zeros(32) << OP_CHECKSIG};
+    for (int i{1}; i < 28; ++i) {
+        non_minimal << zeros(32) << OP_CHECKSIGADD;
+    }
+    non_minimal << std::vector<unsigned char>{17, 0} << OP_NUMEQUAL;
+    BOOST_CHECK_EQUAL("561+0", DatacarrierBytesStr(non_minimal, TapscriptWitness(17, 28, non_minimal)));
+    // The credit is the shape of the run, not the size of its keys: a leaf may hold either
+    BOOST_CHECK_EQUAL("0+0", DatacarrierBytesStr(MultiAScript(3, 5, 33), TapscriptWitness(3, 5, MultiAScript(3, 5, 33))));
+    // A run closed by OP_NUMEQUALVERIFY says the same thing as one closed by OP_NUMEQUAL
+    const CScript verify{MultiAScript(3, 5, 32, OP_NUMEQUALVERIFY)};
+    BOOST_CHECK_EQUAL("0+0", DatacarrierBytesStr(verify, TapscriptWitness(3, 5, verify)));
+
+    // A 32 byte push is only a key where something spends it. The preimage of a hashlock and
+    // the hash it is checked against are neither of them keys, in a leaf or anywhere else
+    BOOST_CHECK_EQUAL("0+0", DatacarrierBytesStr(CScript() << OP_SHA256 << zeros(32) << OP_EQUALVERIFY
+                                                           << zeros(33) << OP_CHECKSIG));
+    BOOST_CHECK_EQUAL("0+0", DatacarrierBytesStr(CScript() << zeros(32) << OP_SHA256 << zeros(32)
+                                                           << OP_EQUALVERIFY << zeros(32) << OP_CHECKSIG));
+
+    // Padding the run forfeits the credit rather than earning one, so an 11-of-15 written the
+    // long way round is charged as though it proved nothing but the key it opens on
+    CScript padded{CScript() << zeros(32) << OP_CHECKSIG};
+    for (int i{1}; i < 15; ++i) {
+        padded << zeros(32) << OP_NOP << OP_CHECKSIGADD;
+    }
+    padded << 11 << OP_NUMEQUAL;
+    BOOST_CHECK_EQUAL("132+0", DatacarrierBytesStr(padded, TapscriptWitness(11, 15, padded)));
+    // ... while an OP_NOP does not hide the key beneath it from the opcode that spends it
+    BOOST_CHECK_EQUAL("0+0", DatacarrierBytesStr(CScript() << zeros(32) << OP_NOP << OP_CHECKSIG));
+
+    // Naming a k the run cannot satisfy forfeits the credit too
+    CScript inflated{CScript() << zeros(32) << OP_CHECKSIG};
+    for (int i{1}; i < 15; ++i) {
+        inflated << zeros(32) << OP_CHECKSIGADD;
+    }
+    inflated << 20 << OP_NUMEQUAL;
+    BOOST_CHECK_EQUAL("132+0", DatacarrierBytesStr(inflated, TapscriptWitness(11, 15, inflated)));
+
+    // The OP_CHECKSIG a run opens on credits one of the k already, so a 1-of-n is credited once
+    BOOST_CHECK_EQUAL("0+0", DatacarrierBytesStr(MultiAScript(1, 3), TapscriptWitness(1, 3, MultiAScript(1, 3))));
+    // Naming more signatures than the spend offers earns nothing here as it does elsewhere
+    BOOST_CHECK_EQUAL("132+0", DatacarrierBytesStr(MultiAScript(11, 15), TapscriptWitness(1, 15, MultiAScript(11, 15))));
+
+    // A key inside an OP_FALSE OP_IF envelope is counted with the envelope, once
+    BOOST_CHECK_EQUAL("0+37", DatacarrierBytesStr(CScript() << OP_FALSE << OP_IF << zeros(32)
+                                                            << OP_CHECKSIG << OP_ENDIF));
+    // A dropped key is already counted as dropped data; it is not charged twice, and no credit
+    // drives the count below zero
+    BOOST_CHECK_EQUAL("0+35", DatacarrierBytesStr(CScript() << zeros(32) << OP_CHECKSIG << zeros(33) << OP_DROP));
+    CScript over_credited{MultiAScript(3, 3)};
+    over_credited << OP_3 << OP_NUMEQUAL << OP_3 << OP_NUMEQUAL;
+    BOOST_CHECK_EQUAL("0+0", DatacarrierBytesStr(over_credited));
+
+    // A 32 byte push nothing spends and no drop balances is reached by neither rule. It is
+    // stranded on the stack, which leaves the leaf unspendable, so it buys nothing.
+    CScript stranded;
+    for (int i{0}; i < 15; ++i) {
+        stranded << zeros(32);
+    }
+    BOOST_CHECK_EQUAL("0+0", DatacarrierBytesStr(stranded));
+    // Balance the same pushes with drops and the run rule charges them whole
+    BOOST_CHECK_EQUAL("0+496", DatacarrierBytesStr(CScript{stranded} << OP_2DROP << OP_2DROP << OP_2DROP
+                                                                     << OP_2DROP << OP_2DROP << OP_2DROP
+                                                                     << OP_2DROP << OP_DROP));
+}
+
+/** Unproven-key bytes of a script, given the keys a signature verified against (or none observed). */
+static size_t UnprovenBytes(const CScript& script, const CScriptWitness& witness, const VerifiedKeys* verified = nullptr)
+{
+    return script.DatacarrierBytes(0, &witness, /*dead_branches=*/false, verified).first;
+}
+
+/** The keys MultisigScript and MultiAScript use, numbered from first to last inclusive, from 1. */
+static VerifiedKeys KeysUpTo(const int last, const size_t key_size = 33, const int first = 1)
+{
+    VerifiedKeys keys;
+    for (int i{first}; i <= last; ++i) keys.insert(std::vector<unsigned char>(key_size, i));
+    return keys;
+}
+
+/**
+ * A decoy that credits every key of an n-key multisig but never runs, which a witness of
+ * signature-shaped items then pays for. OP_1 OP_NOTIF <n-1 checks> OP_ENDIF <drops> <1-of-n>.
+ */
+static CScript DecoyMultisig(const int n, const int m = 1, const size_t key_size = 33)
+{
+    CScript script{CScript() << OP_1 << OP_NOTIF};
+    for (int i{0}; i < n - 1; ++i) script << OP_CHECKSIG;
+    script << OP_ENDIF;
+    for (int i{0}; i < (n - 1) / 2; ++i) script << OP_2DROP;
+    if ((n - 1) % 2) script << OP_DROP;
+    const CScript multisig{MultisigScript(m, n, key_size)};
+    script.insert(script.end(), multisig.begin(), multisig.end());
+    return script;
+}
+
+BOOST_AUTO_TEST_CASE(script_DatacarrierBytes_verified_keys)
+{
+    // The posted proof of concept: 14 checks that never run credit 15 keys, one signature is real.
+    const CScript poc{DecoyMultisig(15)};
+    const CScriptWitness poc_witness{MultisigWitness(15, poc)};
+    // Static count alone is fooled.
+    BOOST_CHECK_EQUAL(0U, UnprovenBytes(poc, poc_witness));
+    // Only the key that signed is credited: 14 unproven, 4 beyond the allowance of 10.
+    VerifiedKeys one{KeysUpTo(1)};
+    BOOST_CHECK_EQUAL(132U, UnprovenBytes(poc, poc_witness, &one));
+    // Observing nothing verified at all is an observation, and it is charged more, not less.
+    VerifiedKeys none;
+    BOOST_CHECK_EQUAL(165U, UnprovenBytes(poc, poc_witness, &none));
+    // Not observing anything (nullptr) falls back to the static count and never reads as verified.
+    BOOST_CHECK_EQUAL(0U, UnprovenBytes(poc, poc_witness, nullptr));
+    // Keys that are not in the script, or differ in a single byte, earn nothing.
+    VerifiedKeys foreign{KeysUpTo(30, 33, 16)};
+    BOOST_CHECK_EQUAL(165U, UnprovenBytes(poc, poc_witness, &foreign));
+    VerifiedKeys off_by_one;
+    off_by_one.insert(std::vector<unsigned char>(32, 1));
+    off_by_one.insert(std::vector<unsigned char>(34, 1));
+    BOOST_CHECK_EQUAL(165U, UnprovenBytes(poc, poc_witness, &off_by_one));
+    // All keys verified is free, and so is a spend within the allowance of 10 unverified keys.
+    VerifiedKeys all{KeysUpTo(15)};
+    BOOST_CHECK_EQUAL(0U, UnprovenBytes(poc, poc_witness, &all));
+    VerifiedKeys five{KeysUpTo(5)};
+    BOOST_CHECK_EQUAL(0U, UnprovenBytes(poc, poc_witness, &five));
+    VerifiedKeys four{KeysUpTo(4)};
+    BOOST_CHECK_EQUAL(33U, UnprovenBytes(poc, poc_witness, &four));
+
+    // The live shape from the #422 review: junk dropped up front, then 14 live OP_CHECKSIG OP_DROP pairs
+    // that take a key and an empty signature from the witness, then a 1-of-15 with one real signature.
+    // No pushed key sits beside a signature check, so the static count finds nothing to charge.
+    {
+        CScript live{CScript() << OP_2DROP << OP_2DROP << OP_2DROP << OP_2DROP << OP_2DROP << OP_2DROP << OP_2DROP};
+        for (int i{0}; i < 14; ++i) live << OP_CHECKSIG << OP_DROP;
+        const CScript multisig{MultisigScript(1, 15)};
+        live.insert(live.end(), multisig.begin(), multisig.end());
+        CScriptWitness live_witness;
+        live_witness.stack.emplace_back();                       // the CHECKMULTISIG dummy
+        live_witness.stack.emplace_back(72, 1);                  // the one real signature
+        for (int i{0}; i < 14; ++i) {
+            live_witness.stack.emplace_back();                   // an empty signature
+            live_witness.stack.emplace_back(33, 0x80 + i);       // the key CHECKSIG takes
+        }
+        for (int i{0}; i < 14; ++i) live_witness.stack.emplace_back(72, 2); // junk, dropped up front
+        live_witness.stack.emplace_back(live.begin(), live.end());
+        BOOST_CHECK_EQUAL(0U, UnprovenBytes(live, live_witness));
+        BOOST_CHECK_EQUAL(132U, UnprovenBytes(live, live_witness, &one));
+        BOOST_CHECK_EQUAL(0U, live.DatacarrierBytes(0, &live_witness, /*dead_branches=*/false, &one).second);
+        // The junk is 14 * 72 witness bytes that nothing charges.
+    }
+
+    // Allowance edge: 10 unverified is free, 11 costs one key, alone or beside verified keys.
+    for (const int verified_count : {1, 3}) {
+        const VerifiedKeys verified{KeysUpTo(verified_count)};
+        for (const int unproven : {9, 10, 11, 12}) {
+            const CScript script{DecoyMultisig(verified_count + unproven, verified_count)};
+            const CScriptWitness witness{MultisigWitness(verified_count + unproven, script)};
+            BOOST_CHECK_EQUAL(0U, UnprovenBytes(script, witness));
+            BOOST_CHECK_EQUAL(size_t(unproven > 10 ? unproven - 10 : 0) * 33, UnprovenBytes(script, witness, &verified));
+        }
+    }
+
+    // Key count boundaries of CHECKMULTISIG: 0, 1, 16, 17, 20.
+    const CScript empty_multisig{MultisigScript(0, 0)};
+    BOOST_CHECK_EQUAL(0U, UnprovenBytes(empty_multisig, MultisigWitness(0, empty_multisig), &none));
+    for (const auto& [n, expected] : std::vector<std::pair<int, size_t>>{{1, 0}, {16, 165}, {17, 198}, {20, 297}}) {
+        const CScript script{DecoyMultisig(n)};
+        const CScriptWitness witness{MultisigWitness(n, script)};
+        BOOST_CHECK_EQUAL(0U, UnprovenBytes(script, witness));
+        BOOST_CHECK_EQUAL(expected, UnprovenBytes(script, witness, &one));
+    }
+
+    // Honest multisig is free whenever the signing keys are what was verified.
+    const CScript m11{MultisigScript(11, 15)};
+    VerifiedKeys eleven{KeysUpTo(11)};
+    BOOST_CHECK_EQUAL(0U, UnprovenBytes(m11, MultisigWitness(11, m11), &eleven));
+    const CScript m2{MultisigScript(2, 3)};
+    VerifiedKeys two{KeysUpTo(2)};
+    BOOST_CHECK_EQUAL(0U, UnprovenBytes(m2, MultisigWitness(2, m2), &two));
+    // A 65 byte push in a witness multisig script is never a key: segwit policy refuses an uncompressed
+    // key wherever it checks one, so the odd-push rule counts every such slot as data in full, outside the
+    // allowance, whether or not a signature was observed against it. All 15 slots of this 1-of-15 are 65
+    // byte pushes, so the whole 15 * 65 = 975 bytes are charged, by the static count alone and unchanged by
+    // any set of verified keys. The allowance (10 compressed keys) applies only to key-sized pushes.
+    const CScript wide_poc{DecoyMultisig(15, 1, 65)};
+    VerifiedKeys wide_one{KeysUpTo(1, 65)};
+    BOOST_CHECK_EQUAL(975U, UnprovenBytes(wide_poc, MultisigWitness(15, wide_poc)));
+    BOOST_CHECK_EQUAL(975U, UnprovenBytes(wide_poc, MultisigWitness(15, wide_poc), &wide_one));
+    // A verified set never rescues a 65 byte witness slot, so a 33 byte entry (or any entry) leaves it full.
+    VerifiedKeys narrow_one{KeysUpTo(1, 33)};
+    BOOST_CHECK_EQUAL(975U, UnprovenBytes(wide_poc, MultisigWitness(15, wide_poc), &narrow_one));
+    // 1-of-11 and 1-of-6 of 65 byte slots: all 11 * 65 = 715 and all 6 * 65 = 390 bytes are data in full.
+    const CScript wide_11{DecoyMultisig(11, 1, 65)};
+    BOOST_CHECK_EQUAL(715U, UnprovenBytes(wide_11, MultisigWitness(11, wide_11), &wide_one));
+    const CScript wide_6{DecoyMultisig(6, 1, 65)};
+    BOOST_CHECK_EQUAL(390U, UnprovenBytes(wide_6, MultisigWitness(6, wide_6), &wide_one));
+    const CScript narrow_11{DecoyMultisig(11)};
+    BOOST_CHECK_EQUAL(0U, UnprovenBytes(narrow_11, MultisigWitness(11, narrow_11), &one));
+
+    // One key named many times and verified once: every push has the same bytes, so all are credited.
+    // This carries no data, since only one key's worth of bytes is repeated. Where the static count
+    // already charges for it, the larger of the two stands.
+    const std::vector<unsigned char> key(33, 7);
+    CScript repeated{CScript() << 1};
+    for (int i{0}; i < 15; ++i) repeated << key;
+    repeated << 15 << OP_CHECKMULTISIG;
+    VerifiedKeys the_key;
+    the_key.insert(key);
+    BOOST_CHECK_EQUAL(132U, UnprovenBytes(repeated, MultisigWitness(1, repeated)));
+    BOOST_CHECK_EQUAL(132U, UnprovenBytes(repeated, MultisigWitness(1, repeated), &the_key));
+    CScript repeated_decoy{CScript() << OP_1 << OP_NOTIF};
+    for (int i{0}; i < 14; ++i) repeated_decoy << key << OP_CHECKSIG;
+    repeated_decoy << OP_ENDIF;
+    for (int i{0}; i < 7; ++i) repeated_decoy << OP_2DROP;
+    repeated_decoy << key << OP_CHECKSIG;
+    CScriptWitness repeated_witness;
+    repeated_witness.stack.emplace_back(72, 1);
+    for (int i{0}; i < 14; ++i) repeated_witness.stack.emplace_back(72, 2);
+    repeated_witness.stack.emplace_back(repeated_decoy.begin(), repeated_decoy.end());
+    BOOST_CHECK_EQUAL(0U, UnprovenBytes(repeated_decoy, repeated_witness));
+    BOOST_CHECK_EQUAL(0U, UnprovenBytes(repeated_decoy, repeated_witness, &the_key));
+    BOOST_CHECK_EQUAL(165U, UnprovenBytes(repeated_decoy, repeated_witness, &none));
+
+    // A dropped run of keys is counted whole by the caller as data, and is not charged again here,
+    // with or without a verified set, whatever it holds.
+    const CScript dropped{CScript() << std::vector<unsigned char>(33, 1) << std::vector<unsigned char>(33, 2) << OP_2DROP};
+    VerifiedKeys first_dropped{KeysUpTo(1)};
+    for (const VerifiedKeys* verified : std::initializer_list<const VerifiedKeys*>{nullptr, &none, &first_dropped}) {
+        const auto dcb{dropped.DatacarrierBytes(0, nullptr, /*dead_branches=*/false, verified)};
+        BOOST_CHECK_EQUAL(0U, dcb.first);
+        BOOST_CHECK_EQUAL(dropped.DatacarrierBytes(0).second, dcb.second);
+    }
+
+    // Tapscript k-of-n. Honest 2-of-3 is free, and near the wide end a witness claiming more
+    // signatures than verified is caught.
+    const CScript multi_a{MultiAScript(2, 3)};
+    VerifiedKeys first_two{KeysUpTo(2, 32)};
+    BOOST_CHECK_EQUAL(0U, UnprovenBytes(multi_a, TapscriptWitness(2, 3, multi_a), &first_two));
+    for (const int n : {127, 128}) {
+        const CScript wide_a{MultiAScript(n, n)};
+        const CScriptWitness all_signed{TapscriptWitness(n, n, wide_a)};
+        VerifiedKeys everyone{KeysUpTo(n, 32)};
+        BOOST_CHECK_EQUAL(0U, UnprovenBytes(wide_a, all_signed));
+        BOOST_CHECK_EQUAL(0U, UnprovenBytes(wide_a, all_signed, &everyone));
+        // 117 of the n keys verified, so n - 117 are unproven: 10 or 11 for these n. They are 32 byte
+        // pushes, so ten of them (320) fit the allowance of 330 bytes and eleven (352) are over by 22.
+        VerifiedKeys most_of_them{KeysUpTo(117, 32)};
+        BOOST_CHECK_EQUAL(size_t(n - 117) * 32 > 330 ? size_t(n - 117) * 32 - 330 : 0, UnprovenBytes(wide_a, all_signed, &most_of_them));
+    }
+    // 128 keys, a witness showing 128 signatures, but only 117 keys verified: 11 unproven, 22 bytes over.
+    const CScript wide_a{MultiAScript(128, 128)};
+    VerifiedKeys most{KeysUpTo(117, 32)};
+    BOOST_CHECK_EQUAL(22U, UnprovenBytes(wide_a, TapscriptWitness(128, 128, wide_a), &most));
+}
+
+BOOST_AUTO_TEST_CASE(script_DatacarrierBytes_tx_verified_keys)
+{
+    // A transaction of P2WSH inputs, each spending the given script with the given witness.
+    const CScript honest{MultisigScript(1, 3)};
+    const CScript decoy{DecoyMultisig(15)};
+    const CScriptWitness honest_witness{MultisigWitness(1, honest)};
+    const CScriptWitness decoy_witness{MultisigWitness(15, decoy)};
+    const CScript p2wsh{CScript() << OP_0 << std::vector<unsigned char>(32, 1)};
+
+    CCoinsView dummy;
+    CCoinsViewCache view{&dummy};
+    const auto make_tx{[&](const std::vector<const CScriptWitness*>& witnesses) {
+        CMutableTransaction mtx;
+        for (size_t i{0}; i < witnesses.size(); ++i) {
+            const COutPoint prevout{Txid::FromUint256(uint256{static_cast<unsigned char>(i + 1)}), 0};
+            view.AddCoin(prevout, Coin{CTxOut{COIN, p2wsh}, 1, false}, true);
+            mtx.vin.emplace_back(prevout);
+            mtx.vin.back().scriptWitness = *witnesses[i];
+        }
+        mtx.vout.emplace_back(COIN, CScript() << OP_TRUE);
+        return CTransaction{mtx};
+    }};
+    VerifiedKeys one{KeysUpTo(1)};
+    const std::vector<VerifiedKeys> verified_both{one, one};
+
+    // The decoy sits in input 1 only. The set of input 1 is the one that is consulted for it, and the
+    // honest input 0 with its own set adds nothing.
+    {
+        const CTransaction tx{make_tx({&honest_witness, &decoy_witness})};
+        BOOST_CHECK_EQUAL(0U, DatacarrierBytes(tx, view).first);
+        BOOST_CHECK_EQUAL(132U, DatacarrierBytes(tx, view, &verified_both).first);
+        // Sets crossed over the inputs: input 1 verified all of its keys, input 0 verified none of its own.
+        const std::vector<VerifiedKeys> crossed{VerifiedKeys{}, KeysUpTo(15)};
+        BOOST_CHECK_EQUAL(0U, DatacarrierBytes(tx, view, &crossed).first);
+        const std::vector<VerifiedKeys> only_first_input{KeysUpTo(15), VerifiedKeys{}};
+        BOOST_CHECK_EQUAL(165U, DatacarrierBytes(tx, view, &only_first_input).first);
+    }
+    // And in input 0 only, with the honest one after it.
+    {
+        const CTransaction tx{make_tx({&decoy_witness, &honest_witness})};
+        BOOST_CHECK_EQUAL(132U, DatacarrierBytes(tx, view, &verified_both).first);
+    }
+    // Two decoys add up.
+    {
+        const CTransaction tx{make_tx({&decoy_witness, &decoy_witness})};
+        BOOST_CHECK_EQUAL(264U, DatacarrierBytes(tx, view, &verified_both).first);
+    }
+    // Nothing observed (an empty vector) or a vector that does not have one set per input is not an
+    // observation, whatever it holds, and the static count stands.
+    {
+        const CTransaction tx{make_tx({&honest_witness, &decoy_witness})};
+        const std::vector<VerifiedKeys> empty;
+        BOOST_CHECK(DatacarrierBytes(tx, view, &empty) == DatacarrierBytes(tx, view));
+        const std::vector<VerifiedKeys> too_short{one};
+        BOOST_CHECK(DatacarrierBytes(tx, view, &too_short) == DatacarrierBytes(tx, view));
+        const std::vector<VerifiedKeys> too_long{one, one, one};
+        BOOST_CHECK(DatacarrierBytes(tx, view, &too_long) == DatacarrierBytes(tx, view));
+        BOOST_CHECK_EQUAL(0U, DatacarrierBytes(tx, view, &empty).first);
+    }
+
+    // The cached recount (fill the cache from the static count, then recount reusing it) equals the
+    // recount with no cache, for every shape and key set, including the crossed, partial and empty ones.
+    // This is the invariant the dead-branch-reuse optimisation rests on.
+    {
+        // A witness script that carries dead-branch data (a push/2drop run) as well as decoy keys, so its
+        // .second (the dead-branch count the recount reuses) is non-zero, not only its key-dependent
+        // .first. The other shapes all have .second == 0, so without this the reuse of a non-zero count
+        // would go untested.
+        CScript data_and_keys{CScript() << std::vector<unsigned char>(40, 7) << std::vector<unsigned char>(40, 8) << OP_2DROP};
+        const CScript decoy_tail{DecoyMultisig(15)};
+        data_and_keys.insert(data_and_keys.end(), decoy_tail.begin(), decoy_tail.end());
+        const CScriptWitness data_witness{MultisigWitness(15, data_and_keys)};
+        // Guard: the added shape really does carry a non-zero dead-branch count for the recount to reuse.
+        BOOST_CHECK(DatacarrierBytes(make_tx({&data_witness}), view).second > 0);
+
+        const std::vector<std::vector<const CScriptWitness*>> shapes{
+            {&honest_witness, &decoy_witness},
+            {&decoy_witness, &honest_witness},
+            {&decoy_witness, &decoy_witness},
+            {&honest_witness, &honest_witness},
+            {&data_witness, &honest_witness},
+            {&decoy_witness, &data_witness},
+            {&data_witness, &data_witness},
+        };
+        const std::vector<std::vector<VerifiedKeys>> key_sets{
+            {one, one},
+            {VerifiedKeys{}, KeysUpTo(15)},
+            {KeysUpTo(15), VerifiedKeys{}},
+            {VerifiedKeys{}, VerifiedKeys{}},
+            {KeysUpTo(15), KeysUpTo(15)},
+        };
+        for (const auto& shape : shapes) {
+            const CTransaction tx{make_tx(shape)};
+            for (const auto& keys : key_sets) {
+                std::vector<DatacarrierInputCache> cache;
+                DatacarrierBytes(tx, view, /*verified_keys=*/nullptr, &cache); // populate from the static count
+                BOOST_CHECK(DatacarrierBytes(tx, view, &keys, &cache) == DatacarrierBytes(tx, view, &keys));
+            }
+        }
+    }
+}
+
+/** A checker that answers as told, so the recorder can be seen to change nothing. */
+class FixedAnswerChecker : public BaseSignatureChecker
+{
+public:
+    bool answer;
+    explicit FixedAnswerChecker(bool a) : answer{a} {}
+    bool CheckECDSASignature(const std::vector<unsigned char>&, const std::vector<unsigned char>&, const CScript&, SigVersion, SighashRules) const override { return answer; }
+    bool CheckSchnorrSignature(Span<const unsigned char>, Span<const unsigned char>, SigVersion, ScriptExecutionData&, ScriptError*, SighashRules) const override { return answer; }
+    bool CheckLockTime(const CScriptNum&) const override { return answer; }
+    bool CheckSequence(const CScriptNum&) const override { return answer; }
+};
+
+/** A checker that accepts a signature only under the given signature hash rules. */
+class RulesOnlyChecker : public BaseSignatureChecker
+{
+public:
+    SighashRules accepted;
+    explicit RulesOnlyChecker(SighashRules r) : accepted{r} {}
+    bool CheckECDSASignature(const std::vector<unsigned char>&, const std::vector<unsigned char>&, const CScript&, SigVersion, SighashRules rules) const override { return rules == accepted; }
+    bool CheckSchnorrSignature(Span<const unsigned char>, Span<const unsigned char>, SigVersion, ScriptExecutionData&, ScriptError*, SighashRules rules) const override { return rules == accepted; }
+};
+
+BOOST_AUTO_TEST_CASE(key_recording_signature_checker)
+{
+    const std::vector<unsigned char> sig(72, 1), key(33, 2), xonly(32, 3);
+    const CScript code;
+    ScriptExecutionData execdata;
+    for (const bool answer : {true, false}) {
+        FixedAnswerChecker inner{answer};
+        VerifiedKeys keys;
+        KeyRecordingSignatureChecker recorder{inner, keys};
+        // Answers pass through unchanged, and only the keys that verified are noted.
+        BOOST_CHECK_EQUAL(answer, recorder.CheckECDSASignature(sig, key, code, SigVersion::WITNESS_V0));
+        BOOST_CHECK_EQUAL(answer, recorder.CheckSchnorrSignature(sig, xonly, SigVersion::TAPSCRIPT, execdata));
+        BOOST_CHECK_EQUAL(answer, recorder.CheckLockTime(CScriptNum{1}));
+        BOOST_CHECK_EQUAL(answer, recorder.CheckSequence(CScriptNum{1}));
+        BOOST_CHECK_EQUAL(keys.size(), answer ? 2U : 0U);
+        if (answer) {
+            BOOST_CHECK(keys.count(key));
+            BOOST_CHECK(keys.count(xonly));
+        }
+    }
+
+    // Past the cap further keys go unnoticed, but every answer is still passed through.
+    FixedAnswerChecker inner{true};
+    VerifiedKeys keys;
+    KeyRecordingSignatureChecker recorder{inner, keys};
+    for (unsigned int i{0}; i < MAX_PUBKEYS_PER_MULTI_A + 10; ++i) {
+        std::vector<unsigned char> k(33, 2);
+        k[1] = i & 0xff;
+        k[2] = i >> 8;
+        BOOST_CHECK(recorder.CheckECDSASignature(sig, k, code, SigVersion::WITNESS_V0));
+    }
+    BOOST_CHECK_EQUAL(keys.size(), size_t{MAX_PUBKEYS_PER_MULTI_A});
+
+    // The signature hash rules reach the wrapped checker as given, and a key is noted under either set.
+    for (const SighashRules accepted : {SighashRules::LEGACY, SighashRules::UNIFIED}) {
+        RulesOnlyChecker rules_inner{accepted};
+        for (const SighashRules asked : {SighashRules::LEGACY, SighashRules::UNIFIED}) {
+            VerifiedKeys rules_keys;
+            KeyRecordingSignatureChecker rules_recorder{rules_inner, rules_keys};
+            const bool expected{asked == accepted};
+            BOOST_CHECK_EQUAL(expected, rules_recorder.CheckECDSASignature(sig, key, code, SigVersion::WITNESS_V0, asked));
+            BOOST_CHECK_EQUAL(expected, rules_recorder.CheckSchnorrSignature(sig, xonly, SigVersion::TAPSCRIPT, execdata, nullptr, asked));
+            BOOST_CHECK_EQUAL(rules_keys.size(), expected ? 2U : 0U);
+        }
+    }
 }
 
 BOOST_AUTO_TEST_CASE(script_GetScriptForTransactionInput)
