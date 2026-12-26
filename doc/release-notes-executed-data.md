@@ -15,5 +15,8 @@ Policy
   untaken numbers, 80 bytes of untaken code and 64 bytes of small values. The new
   `-datacarrierexecuted` option (default: 1) turns the extra count off, and
   `-corepolicy` turns it off with `-datacarrierfullcount`, which it needs.
+  A refusal after the scripts ran gives in its details (`reject-details` in
+  `testmempoolaccept`, and the `sendrawtransaction` error) the bytes counted,
+  the limit, and how many of them came from executed data.
   Consensus and block validation are untouched: the count reads the policy
   script-validation pass of mempool acceptance only.

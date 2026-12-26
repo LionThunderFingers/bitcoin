@@ -1623,13 +1623,17 @@ bool MemPoolAccept::PolicyScriptChecks(const ATMPArgs& args, Workspace& ws)
     if (executed) {
         const bool observed{ws.m_verified_keys.size() == tx.vin.size()};
         bool untraceable{false};
-        const auto dcb = DatacarrierBytes(tx, m_view, observed ? &ws.m_verified_keys : nullptr, /*input_cache=*/nullptr, &ws.m_traces, &untraceable);
+        size_t executed_bytes{0};
+        const auto dcb = DatacarrierBytes(tx, m_view, observed ? &ws.m_verified_keys : nullptr, /*input_cache=*/nullptr, &ws.m_traces, &untraceable, &executed_bytes);
         // A model that disagrees with the interpreter must not hide behind the ordinary reason.
         if (untraceable && !args.m_ignore_rejects.count("txn-datacarrier-untraceable")) {
             return state.Invalid(TxValidationResult::TX_INPUTS_NOT_STANDARD, "txn-datacarrier-untraceable");
         }
         if (dcb.first + dcb.second > m_pool.m_opts.max_datacarrier_bytes.value_or(0)) {
-            return state.Invalid(TxValidationResult::TX_NOT_STANDARD, "txn-datacarrier-exceeded");
+            // Say how much of it is bytes the scripts were given but did not use, so a spender can tell
+            // an unused branch or stack item from an oversized OP_RETURN.
+            return state.Invalid(TxValidationResult::TX_NOT_STANDARD, "txn-datacarrier-exceeded",
+                                 strprintf("%d > %d, %d from executed data", dcb.first + dcb.second, m_pool.m_opts.max_datacarrier_bytes.value_or(0), executed_bytes));
         }
     } else if (recount && ws.m_verified_keys.size() == tx.vin.size()) {
         const auto dcb = DatacarrierBytes(tx, m_view, &ws.m_verified_keys, &ws.m_carrier_cache);

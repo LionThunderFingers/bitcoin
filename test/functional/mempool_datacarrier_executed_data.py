@@ -20,6 +20,7 @@ the option that build does not know.
 """
 import hashlib
 import os
+import re
 from random import randbytes
 
 from test_framework.crypto.ripemd160 import ripemd160
@@ -71,6 +72,7 @@ from test_framework.script import (
     OP_NOTIF,
     OP_NUMEQUAL,
     OP_OVER,
+    OP_RETURN,
     OP_ROT,
     OP_SHA256,
     OP_SIZE,
@@ -166,7 +168,7 @@ class ExecutedDataTest(BitcoinTestFramework):
             if should_accept:
                 good = res['allowed']
             else:
-                good = (not res['allowed']) and res['reject-reason'] == REJECT
+                good = (not res['allowed']) and res['reject-reason'] == REJECT and self.details_ok(res, n, limit, charge, control)
             if not good:
                 ok = False
                 detail.append(f"node{n} limit {limit}: expected {'accept' if should_accept else 'reject'}, got {res}")
@@ -179,6 +181,18 @@ class ExecutedDataTest(BitcoinTestFramework):
             detail.append("-corepolicy should not count it")
         self.verdict(what + (f" (charge {charge})" if charge is not None else " (rejected)"), ok, "; ".join(detail))
         return tx
+
+    @staticmethod
+    def details_ok(res, n, limit, charge, control):
+        """A refusal after the scripts ran says how many bytes it counted, the limit, and how many of them came
+        from executed data. One from the static count before the scripts run has no such details. On node 0 a
+        spend the node without this accounting accepts is refused only by it, so the details must be there."""
+        m = re.fullmatch(rf"{REJECT}, (\d+) > (\d+), (\d+) from executed data", res.get('reject-details', ''))
+        if m is None:
+            return not (n == 0 and control == 'accept')
+        counted, said_limit, executed = map(int, m.groups())
+        return (said_limit == limit and counted > limit and executed <= counted
+                and (charge is None or counted == charge) and (n != 0 or control != 'accept' or executed > 0))
 
     # ---- building blocks ----
 
@@ -205,8 +219,8 @@ class ExecutedDataTest(BitcoinTestFramework):
         f = self.wallet.send_to(from_node=self.nodes[0], scriptPubKey=spk, amount=FUNDING)
         return COutPoint(int(f['txid'], 16), f['sent_vout'])
 
-    def spend_many(self, specs, locktime=0, mature=0):
-        """Fund every spec and return an unmined tx spending all of them.
+    def spend_many(self, specs, locktime=0, mature=0, outputs=()):
+        """Fund every spec and return an unmined tx spending all of them, with outputs after its own.
 
         A spec has 'spk', 'stack' (a function of the tx and input index giving the witness), and
         optionally 'script_sig' (same, giving the scriptSig) and 'sequence'."""
@@ -216,7 +230,7 @@ class ExecutedDataTest(BitcoinTestFramework):
         tx.version = 2
         tx.nLockTime = locktime
         tx.vin = [CTxIn(op, nSequence=s.get('sequence', 0xffffffff)) for op, s in zip(outpoints, specs)]
-        tx.vout = [CTxOut(FUNDING * len(specs) - 10_000 * len(specs), script_to_p2wsh_script(CScript([OP_TRUE])))]
+        tx.vout = [CTxOut(FUNDING * len(specs) - 10_000 * len(specs), script_to_p2wsh_script(CScript([OP_TRUE])))] + list(outputs)
         tx.wit.vtxinwit = [CTxInWitness() for _ in specs]
         for i, s in enumerate(specs):
             if 'stack' in s:
@@ -476,9 +490,19 @@ class ExecutedDataTest(BitcoinTestFramework):
         for size in (0, 75, 76):
             item = mini(size)
             self.check(self.spend(drop, lambda tx, i: [self.p2wsh_sig(K, drop, tx, i), item]), size, f"dropped witness item of {size} bytes")
+        # The details split what was counted: a dropped 75 byte witness item and a 22 byte OP_RETURN output.
+        item = mini(75)
+        op_return = CTxOut(0, CScript([OP_RETURN, bytes(20)]))
+        tx = self.spend_many([self.wsh(drop, lambda tx, i: [self.p2wsh_sig(K, drop, tx, i), item])], outputs=[op_return])
+        res = self.accept(self.nodes[0], tx)
+        self.verdict("dropped witness item and an OP_RETURN output share the limit",
+                     res.get('reject-details') == f"{REJECT}, 97 > 83, 75 from executed data" and self.accept(self.nodes[4], tx)['allowed'],
+                     str(res))
         for size in (0, 1, 16, 17, 75, 76, 255, 256):
             item = mini(size)
-            self.check(self.spend_many([self.p2sh(drop, lambda tx, i: [self.legacy_sig(K, drop, tx, i), item])]), None if size > 83 else size, f"dropped P2SH scriptSig item of {size} bytes")
+            # Unlike a witness item, a scriptSig push nothing used is charged with its push opcode and length.
+            charge = 0 if size == 0 else size + (1 if size <= 75 else (2 if size <= 255 else 3))
+            self.check(self.spend_many([self.p2sh(drop, lambda tx, i: [self.legacy_sig(K, drop, tx, i), item])]), None if charge > 83 else charge, f"dropped P2SH scriptSig item of {size} bytes")
         # A redeemScript of 513 bytes is code.
         keys = [self.newkey() for _ in range(15)]
         redeem = CScript([15] + [self.pub(k) for k in keys] + [15, OP_CHECKMULTISIG])

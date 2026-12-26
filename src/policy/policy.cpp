@@ -648,9 +648,10 @@ static bool FollowDeadBranches(const CTxIn& txin)
 }
 
 std::pair<size_t, size_t> DatacarrierBytes(const CTransaction& tx, const CCoinsViewCache& view, const std::vector<VerifiedKeys>* verified_keys, std::vector<DatacarrierInputCache>* input_cache,
-                                           const std::vector<InputTrace>* traces, bool* untraceable)
+                                           const std::vector<InputTrace>* traces, bool* untraceable, size_t* executed_bytes)
 {
     std::pair<size_t, size_t> ret{0, 0};
+    if (executed_bytes) *executed_bytes = 0;
     // A set per input or none at all. A partial one is not an observation.
     if (verified_keys && verified_keys->size() != tx.vin.size()) verified_keys = nullptr;
 
@@ -708,6 +709,7 @@ std::pair<size_t, size_t> DatacarrierBytes(const CTransaction& tx, const CCoinsV
             const InputTrace* trace{traces->size() == tx.vin.size() ? &(*traces)[i] : nullptr};
             const ExecutedDataCharge extra{ExecutedDataBytes(txin, utxo.scriptPubKey, trace, ranges, dcb.second)};
             ret.second += extra.bytes;
+            if (executed_bytes) *executed_bytes += extra.bytes;
             if (untraceable && extra.untraceable) *untraceable = true;
         }
     }

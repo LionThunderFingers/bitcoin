@@ -275,9 +275,10 @@ struct InputTrace;
  *                            the wrong size, or an empty one, charges every input as not followed. nullptr
  *                            leaves out the executed-data accounting altogether (the static count).
  * @param[out] untraceable    Set if the model behind a trace failed for some input.
+ * @param[out] executed_bytes Set to how many of the counted bytes the executed-data accounting added (0 without traces).
  */
 std::pair<size_t, size_t> DatacarrierBytes(const CTransaction& tx, const CCoinsViewCache& view, const std::vector<VerifiedKeys>* verified_keys = nullptr, std::vector<DatacarrierInputCache>* input_cache = nullptr,
-                                           const std::vector<InputTrace>* traces = nullptr, bool* untraceable = nullptr);
+                                           const std::vector<InputTrace>* traces = nullptr, bool* untraceable = nullptr, size_t* executed_bytes = nullptr);
 
 int32_t CalculateExtraTxWeight(const CTransaction& tx, const CCoinsViewCache& view, const unsigned int weight_per_data_byte);
 
