@@ -1588,7 +1588,9 @@ bool MemPoolAccept::PolicyScriptChecks(const ATMPArgs& args, Workspace& ws)
     // PreChecks counted the unproven pubkeys of each input from the script alone, before any script ran,
     // and a signature-check opcode in code that never runs, or that runs and fails, fools that count.
     // Now that the scripts have run, count again from the keys a signature really verified against.
-    // The recount can only add to what PreChecks charged. datacarriercost pricing is not redone.
+    // PreChecks already checked its own count, so the recount can only refuse what that let through.
+    // It may come out lower: a no-signature input's keys count once, by their own bytes with one free,
+    // not again in the transaction's key count. datacarriercost pricing is not redone.
     // Recording keeps CheckInputScripts out of the script execution cache, so every input ran and has
     // its set, and an input that verified no key is recounted with an empty one. Only a result without
     // one set per input would be no observation, and the static count would stand.
