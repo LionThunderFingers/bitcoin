@@ -11,10 +11,13 @@
 #include <consensus/amount.h>
 #include <consensus/consensus.h>
 #include <consensus/validation.h>
+#include <crypto/common.h>
 #include <kernel/mempool_options.h>
+#include <policy/executed_data.h>
 #include <policy/feerate.h>
 #include <policy/settings.h>
 #include <primitives/transaction.h>
+#include <pubkey.h>
 #include <script/interpreter.h>
 #include <script/script.h>
 #include <script/solver.h>
@@ -33,6 +36,7 @@
 #include <vector>
 
 unsigned int g_script_size_policy_limit{DEFAULT_SCRIPT_SIZE_POLICY_LIMIT};
+bool g_reject_dead_branches{DEFAULT_REJECT_DEAD_BRANCHES};
 
 CAmount GetDustThreshold(const CTxOut& txout, const CFeeRate& dustRelayFeeIn)
 {
@@ -633,17 +637,83 @@ std::pair<CScript, unsigned int> GetScriptForTransactionInput(CScript prevScript
     return std::make_pair(CScript(), 0);
 }
 
-std::pair<size_t, size_t> DatacarrierBytes(const CTransaction& tx, const CCoinsViewCache& view)
+/**
+ * Whether to look for dead branches in this input. A witness over the script size
+ * limit fails IsWitnessStandard right after, so following its constants would be
+ * work spent on a transaction that is rejected anyway.
+ */
+static bool FollowDeadBranches(const CTxIn& txin)
+{
+    return ::g_reject_dead_branches && GetSerializeSize(txin.scriptWitness.stack) <= g_script_size_policy_limit;
+}
+
+std::pair<size_t, size_t> DatacarrierBytes(const CTransaction& tx, const CCoinsViewCache& view, const std::vector<VerifiedKeys>* verified_keys, std::vector<DatacarrierInputCache>* input_cache,
+                                           const std::vector<InputTrace>* traces, bool* untraceable, size_t* executed_bytes)
 {
     std::pair<size_t, size_t> ret{0, 0};
+    if (executed_bytes) *executed_bytes = 0;
+    // A set per input or none at all. A partial one is not an observation.
+    if (verified_keys && verified_keys->size() != tx.vin.size()) verified_keys = nullptr;
 
-    for (const CTxIn& txin : tx.vin) {
+    // With no verified keys this is the static count: fill the cache, one entry per input. With verified
+    // keys and a cache that matches the inputs, this is the recount: reuse each input's dead-branch count
+    // and recompute only its unproven-pubkey part, so the dead-branch scan is not run a second time.
+    const bool populate{input_cache && !traces && !verified_keys};
+    const bool consume{input_cache && !traces && verified_keys && input_cache->size() == tx.vin.size()};
+    if (populate) {
+        input_cache->clear();
+        input_cache->reserve(tx.vin.size());
+    }
+
+    for (size_t i{0}; i < tx.vin.size(); ++i) {
+        const CTxIn& txin = tx.vin[i];
         const CTxOut &utxo = view.AccessCoin(txin.prevout).out;
         auto[script, consensus_weight_per_byte] = GetScriptForTransactionInput(utxo.scriptPubKey, txin);
-        const auto dcb = script.DatacarrierBytes(0, &txin.scriptWitness);
+        // Recount from the verified keys only for an input whose counted script came from the witness:
+        // native P2WSH, a tapscript leaf, and P2SH-wrapped P2WSH, which GetScriptForTransactionInput
+        // returns with a per-byte weight of 1. The witness-based bypass lives there. A script taken from
+        // the scriptSig (legacy P2SH, bare multisig, P2PKH) comes back at WITNESS_SCALE_FACTOR, and keeps
+        // the static count unchanged, byte for byte.
+        const VerifiedKeys* input_keys{(verified_keys && consensus_weight_per_byte == 1) ? &(*verified_keys)[i] : nullptr};
+        std::pair<size_t, size_t> dcb;
+        // Every byte has one role: the executed-data accounting below needs the ranges the full counting
+        // pass emits, so with traces the cache is neither filled nor read and every input is counted in full.
+        DatacarrierRanges ranges;
+        if (populate) {
+            bool normal{false};
+            dcb = script.DatacarrierBytes(0, &txin.scriptWitness, FollowDeadBranches(txin), /*verified_keys=*/nullptr, &normal);
+            input_cache->push_back({dcb.first, dcb.second, normal});
+        } else if (consume) {
+            const DatacarrierInputCache& c{(*input_cache)[i]};
+            if (input_keys && c.normal) {
+                // Only the unproven-pubkey part can change with the keys; the dead-branch count cannot,
+                // so reuse it and recompute only the unproven part, skipping the dead-branch scan. A
+                // per-input empty set is not the same as no observation here (an empty set charges every
+                // counted key, nullptr charges none), so an eligible input is always recomputed, never
+                // read back from c.first.
+                dcb = script.DatacarrierBytesReusing(0, &txin.scriptWitness, input_keys, c.second);
+            } else {
+                // input_keys is set only for a witness-derived script, so this is either an input with no
+                // such script (counted the same with keys or without, i.e. nullptr both times) or one that
+                // took an early return the keys cannot change: the static result stands.
+                dcb = {c.first, c.second};
+            }
+        } else {
+            dcb = script.DatacarrierBytes(0, &txin.scriptWitness, FollowDeadBranches(txin), input_keys, /*reached_normal_return=*/nullptr, traces ? &ranges : nullptr);
+        }
         ret.first += dcb.first;
         ret.second += dcb.second;
+        if (traces) {
+            // Every byte has one role: what the static rule counted stays with it, and the executed-data
+            // accounting adds only what lies outside that.
+            const InputTrace* trace{traces->size() == tx.vin.size() ? &(*traces)[i] : nullptr};
+            const ExecutedDataCharge extra{ExecutedDataBytes(txin, utxo.scriptPubKey, trace, ranges, dcb.second)};
+            ret.second += extra.bytes;
+            if (executed_bytes) *executed_bytes += extra.bytes;
+            if (untraceable && extra.untraceable) *untraceable = true;
+        }
     }
+    if (::g_reject_bpub) ret.second += BPUBBytes(tx);
     for (size_t i{tx.vout.size()}; i; ) {
         const CTxOut& txout = tx.vout[--i];
         const auto dcb = txout.scriptPubKey.DatacarrierBytes(tx.vout.size() - i);
@@ -664,10 +734,11 @@ int32_t CalculateExtraTxWeight(const CTransaction& tx, const CCoinsViewCache& vi
             const CTxOut &utxo = view.AccessCoin(txin.prevout).out;
             auto[script, consensus_weight_per_byte] = GetScriptForTransactionInput(utxo.scriptPubKey, txin);
             if (weight_per_data_byte > consensus_weight_per_byte) {
-                const auto dcb = script.DatacarrierBytes(0, &txin.scriptWitness);
+                const auto dcb = script.DatacarrierBytes(0, &txin.scriptWitness, FollowDeadBranches(txin));
                 mod_weight += int64_t(dcb.first + dcb.second) * (weight_per_data_byte - consensus_weight_per_byte);
             }
         }
+        if (::g_reject_bpub) mod_weight += int64_t(BPUBBytes(tx)) * (weight_per_data_byte - 1);
         if (weight_per_data_byte > WITNESS_SCALE_FACTOR) {
             for (size_t i{tx.vout.size()}; i; ) {
                 const CTxOut& txout = tx.vout[--i];
@@ -678,4 +749,74 @@ int32_t CalculateExtraTxWeight(const CTransaction& tx, const CCoinsViewCache& vi
     }
 
     return int32_t(std::min(mod_weight, int64_t{std::numeric_limits<int32_t>::max()}));
+}
+
+bool g_reject_bpub{DEFAULT_REJECT_BPUB};
+
+static bool IsBPUBHeader(const std::vector<unsigned char>& head)
+{
+    if (head.size() < 10) return false;
+    if (std::equal(head.begin(), head.begin() + 4, "BPUB")) return head[4] == 1;
+    if (head[4] != 4 && head[4] != 5) return false;
+    // The body opens with a 44 byte header and fits in a block, and DEFLATE inflates at most
+    // 1032 times, so the high half of its 64 bit uncompressed size is always zero.
+    const uint32_t body_len{ReadBE32(head.data())};
+    return body_len >= 44 && body_len <= MAX_BLOCK_SERIALIZED_SIZE && ReadBE32(head.data() + 6) == 0;
+}
+
+size_t BPUBBytes(const CTransaction& tx)
+{
+    // Spam can be pushed as the keys of a 1-of-N multisig, since nothing checks the other keys
+    // once the last one signs. Inputs whose witness ends in such a script with the same last key
+    // are joined in input order, taking each key but the last less its first and last bytes, and
+    // counted when the result opens with a known spam header. Keys are taken both as pushes of
+    // any size but OP_0, with N as any opcode valued 0x50 + N, and as compressed keys with OP_N
+    // only, skipping any other input.
+    struct Input {
+        std::vector<unsigned char> control, head;
+        bool compressed_keys;
+        size_t bytes;
+    };
+    std::vector<Input> inputs;
+    std::vector<unsigned char> push_data;
+    for (const CTxIn& txin : tx.vin) {
+        const auto& stack{txin.scriptWitness.stack};
+        if (stack.size() < 2) continue;
+        const CScript script(stack.back().begin(), stack.back().end());
+        CScript::const_iterator it{script.begin()};
+        opcodetype opcode;
+        if (!script.GetOp(it, opcode) || opcode != OP_1) continue;
+        Input input{{}, {}, true, script.size()};
+        size_t keys{0};
+        bool parsed;
+        while ((parsed = script.GetOp(it, opcode, push_data)) && opcode > OP_0 && opcode <= OP_PUSHDATA4) {
+            if (keys++ && input.head.size() < 10 && input.control.size() > 2) {
+                input.head.insert(input.head.end(), input.control.begin() + 1, input.control.begin() + 1 + std::min(10 - input.head.size(), input.control.size() - 2));
+            }
+            input.compressed_keys &= push_data.size() == CPubKey::COMPRESSED_SIZE;
+            input.control.swap(push_data);
+        }
+        if (!parsed || keys < 2 || static_cast<size_t>(opcode) != 0x50 + keys) continue;
+        input.compressed_keys &= keys <= 16;
+        if (!script.GetOp(it, opcode) || opcode != OP_CHECKMULTISIG || it != script.end()) continue;
+        inputs.push_back(std::move(input));
+    }
+
+    std::stable_sort(inputs.begin(), inputs.end(), [](const Input& a, const Input& b) { return a.control < b.control; });
+    size_t bytes{0};
+    for (auto stream{inputs.begin()}; stream != inputs.end();) {
+        const auto end{std::find_if(stream, inputs.end(), [&](const Input& input) { return input.control != stream->control; })};
+        std::vector<unsigned char> head, compressed_head;
+        size_t stream_bytes{0};
+        for (auto input{stream}; input != end; ++input) {
+            if (head.size() < 10) head.insert(head.end(), input->head.begin(), input->head.end());
+            if (input->compressed_keys && compressed_head.size() < 10) {
+                compressed_head.insert(compressed_head.end(), input->head.begin(), input->head.end());
+            }
+            stream_bytes += input->bytes;
+        }
+        if (IsBPUBHeader(head) || IsBPUBHeader(compressed_head)) bytes += stream_bytes;
+        stream = end;
+    }
+    return bytes;
 }

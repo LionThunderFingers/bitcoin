@@ -24,6 +24,7 @@
 #include <util/strencodings.h>
 #include <util/string.h>
 #include <util/thread.h>
+#include <util/threadinterrupt.h>
 #include <util/time.h>
 
 #ifdef ENABLE_TOR_SUBPROCESS
@@ -33,6 +34,7 @@
 #include <algorithm>
 #include <cassert>
 #include <chrono>
+#include <csignal>
 #include <cstdint>
 #include <cstdlib>
 #include <deque>
@@ -83,6 +85,8 @@ static const int MAX_LINE_LENGTH = 100000;
  */
 constexpr int MAX_LINE_COUNT = 1000;
 static const uint16_t DEFAULT_TOR_SOCKS_PORT = 9050;
+
+static CThreadInterrupt g_tor_interrupt;
 
 /****** Low-level TorControlConnection ********/
 
@@ -389,6 +393,11 @@ TorController::~TorController()
 #ifdef ENABLE_TOR_SUBPROCESS
     if (m_process) {
         conn.Command("SIGNAL SHUTDOWN");
+        try {
+            m_process->kill(SIGTERM);
+        } catch (...) {
+            // ignore any exceptions
+        }
         delete m_process;
     }
 #endif
@@ -516,6 +525,7 @@ void TorController::auth_cb(TorControlConnection& _conn, const TorControlReply& 
 {
     if (reply.code == 250) {
         LogDebug(BCLog::TOR, "Authentication successful\n");
+        reconnect_timeout = RECONNECT_TIMEOUT_START;
 
 #ifdef ENABLE_TOR_SUBPROCESS
         if (m_process) {
@@ -693,7 +703,6 @@ void TorController::protocolinfo_cb(TorControlConnection& _conn, const TorContro
 void TorController::connected_cb(TorControlConnection& _conn)
 {
     m_try_exec = false;
-    reconnect_timeout = RECONNECT_TIMEOUT_START;
     // First send a PROTOCOLINFO command to figure out what authentication is expected
     if (!_conn.Command("PROTOCOLINFO 1", std::bind(&TorController::protocolinfo_cb, this, std::placeholders::_1, std::placeholders::_2)))
         LogWarning("tor: Error sending initial protocolinfo command");
@@ -720,6 +729,7 @@ std::string TorController::LaunchTor()
     if (m_process) {
         try {
             m_process->kill();
+            m_process->wait();
         } catch (...) {
             // ignore any exceptions
         }
@@ -741,9 +751,17 @@ std::string TorController::LaunchTor()
     while (!fs::exists(controlport_env_filepath)) {
         if (m_process->poll() != -1) {
             LogDebug(BCLog::TOR, "tor: Tor process died before making control port file\n");
+            delete m_process;
+            m_process = nullptr;
             throw std::runtime_error("tor process died");
         }
-        std::this_thread::sleep_for(std::chrono::seconds(1));
+        if (!g_tor_interrupt.sleep_for(std::chrono::seconds(1))) {
+            LogDebug(BCLog::TOR, "tor: Interrupted while waiting for Tor process to make control port file\n");
+            m_process->kill();
+            delete m_process;
+            m_process = nullptr;
+            throw std::runtime_error("interrupted");
+        }
     }
 
     std::ifstream controlport_file(controlport_env_filepath);
@@ -752,6 +770,7 @@ std::string TorController::LaunchTor()
     if (portline.compare(0, 5, "PORT=")) {
         LogDebug(BCLog::TOR, "tor: Unrecognized control port line in file\n");
         m_process->kill();
+        m_process->wait();
         delete m_process;
         m_process = nullptr;
         throw std::runtime_error("port line unrecognized");
@@ -773,6 +792,7 @@ void TorController::disconnected_cb(TorControlConnection& _conn)
 #ifdef ENABLE_TOR_SUBPROCESS
     if (m_try_exec && !m_execute.empty()) {
         LogDebug(BCLog::TOR, "tor: Not connected to Tor control port %s, trying to launch via %s\n", m_current_tor_control_center, m_execute);
+        m_try_exec = false;
         try {
             m_current_tor_control_center = LaunchTor();
             Reconnect();
@@ -790,6 +810,18 @@ void TorController::disconnected_cb(TorControlConnection& _conn)
              m_current_tor_control_center, reconnect_timeout);
     m_current_tor_control_center = m_connect_tor_control_center;
     m_try_exec = true;  // if this fails
+#ifdef ENABLE_TOR_SUBPROCESS
+    if (m_process) {
+        try {
+            m_process->kill();
+            m_process->wait();
+        } catch (...) {
+            // ignore any exceptions
+        }
+        delete m_process;
+        m_process = nullptr;
+    }
+#endif
 
     // Single-shot timer for reconnect. Use exponential backoff with a maximum.
     struct timeval time = MillisToTimeval(int64_t(reconnect_timeout * 1000.0));
@@ -855,6 +887,7 @@ void StartTorControl(CService onion_service_target)
         LogWarning("tor: Unable to create event_base");
         return;
     }
+    g_tor_interrupt.reset();
 
     torControlThread = std::thread(&util::TraceThread, "torcontrol", [onion_service_target] {
         TorControlThread(onion_service_target);
@@ -865,6 +898,7 @@ void InterruptTorControl()
 {
     if (gBase) {
         LogPrintf("tor: Thread interrupt\n");
+        g_tor_interrupt();
         event_base_once(gBase, -1, EV_TIMEOUT, [](evutil_socket_t, short, void*) {
             event_base_loopbreak(gBase);
         }, nullptr, nullptr);

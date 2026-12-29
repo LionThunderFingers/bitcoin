@@ -30,6 +30,7 @@ add_executable(test_bitcoin
   chainstate_write_tests.cpp
   checkqueue_tests.cpp
   cluster_linearize_tests.cpp
+  coinbase_maturity_tests.cpp
   codex32_tests.cpp
   coins_tests.cpp
   coinscachepair_tests.cpp
@@ -42,6 +43,7 @@ add_executable(test_bitcoin
   dbwrapper_tests.cpp
   denialofservice_tests.cpp
   descriptor_tests.cpp
+  executed_data_tests.cpp
   disconnected_transactions.cpp
   feefrac_tests.cpp
   flatfile_tests.cpp
@@ -89,6 +91,7 @@ add_executable(test_bitcoin
   scheduler_tests.cpp
   script_p2sh_tests.cpp
   script_parse_tests.cpp
+  script_observer_tests.cpp
   script_segwit_tests.cpp
   script_standard_tests.cpp
   script_tests.cpp

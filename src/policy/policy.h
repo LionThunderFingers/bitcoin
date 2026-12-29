@@ -64,6 +64,8 @@ static constexpr unsigned int DEFAULT_BYTES_PER_SIGOP{20};
 static constexpr unsigned int DEFAULT_BYTES_PER_SIGOP_STRICT{20};
 /** Default for -datacarriercost (multiplied by WITNESS_SCALE_FACTOR) */
 static constexpr unsigned int DEFAULT_WEIGHT_PER_DATA_BYTE{4};
+/** Default for -rejectdeadbranches */
+static constexpr bool DEFAULT_REJECT_DEAD_BRANCHES{true};
 /** Default for -rejecttokens */
 static constexpr bool DEFAULT_REJECT_TOKENS{true};
 /** Default for -subdustfeepenalty */
@@ -125,6 +127,8 @@ static const bool DEFAULT_PERMITBAREDATACARRIER{false};
 static const unsigned int MAX_OP_RETURN_RELAY = 83;
 /** Default for -datacarrierfullcount */
 static constexpr bool DEFAULT_DATACARRIER_FULLCOUNT{true};
+/** Default for -datacarrierexecuted */
+static constexpr bool DEFAULT_DATACARRIER_EXECUTED{true};
 /**
  * An extra transaction can be added to a package, as long as it only has one
  * ancestor and is no larger than this. Not really any reason to make this
@@ -173,7 +177,7 @@ static constexpr unsigned int STANDARD_SCRIPT_VERIFY_FLAGS{MANDATORY_SCRIPT_VERI
                                                              SCRIPT_VERIFY_DISCOURAGE_UPGRADABLE_TAPROOT_VERSION |
                                                              SCRIPT_VERIFY_DISCOURAGE_OP_SUCCESS |
                                                              SCRIPT_VERIFY_DISCOURAGE_UPGRADABLE_PUBKEYTYPE |
-                                                             REDUCED_DATA_MANDATORY_VERIFY_FLAGS};
+                                                             REDUCED_DATA_STANDARD_VERIFY_FLAGS};
 
 /** For convenience, standard but not mandatory verify flags. */
 static constexpr unsigned int STANDARD_NOT_MANDATORY_VERIFY_FLAGS{STANDARD_SCRIPT_VERIFY_FLAGS & ~MANDATORY_SCRIPT_VERIFY_FLAGS};
@@ -239,9 +243,42 @@ static inline int64_t GetVirtualTransactionInputSize(const CTxIn& tx)
     return GetVirtualTransactionInputSize(tx, 0, 0);
 }
 
+/** Default for -rejectbpub */
+static constexpr bool DEFAULT_REJECT_BPUB{true};
+extern bool g_reject_bpub;
+/** Witness script bytes of the inputs whose 1-of-N multisig keys carry BPUB spam. */
+size_t BPUBBytes(const CTransaction& tx);
+
 std::pair<CScript, unsigned int> GetScriptForTransactionInput(CScript prevScript, const CTxIn&);
 
-std::pair<size_t, size_t> DatacarrierBytes(const CTransaction& tx, const CCoinsViewCache& view);
+/** Per-input result of the static datacarrier count (verified_keys == nullptr), cached so the
+ *  post-script recount can reuse the dead-branch part and recompute only the unproven-pubkey part. */
+struct DatacarrierInputCache {
+    size_t first;   //!< unproven-pubkey bytes from the static count (keys recompute this)
+    size_t second;  //!< dead-branch/data bytes; independent of the verified keys, reused as-is
+    bool normal;    //!< the per-input script reached DatacarrierBytes's normal return (counted is meaningful)
+};
+
+struct InputTrace;
+
+/**
+ * @param[in]  verified_keys  One set per input of the keys a signature verified against, from the policy
+ *                            script check, or nullptr when none was observed. See CScript::DatacarrierBytes.
+ * @param[in,out] input_cache With verified_keys == nullptr, filled with one entry per input (the static
+ *                            count). With verified_keys set and a cache that matches the inputs, the
+ *                            cached dead-branch count is reused and only the unproven-pubkey part is
+ *                            recomputed, skipping the dead-branch scan. nullptr disables both. Ignored
+ *                            (neither filled nor read) when traces is given: the executed-data accounting
+ *                            needs the full counting pass of every input, which is what emits its ranges.
+ * @param[in]  traces         One trace per input from the policy script check. When given, the second member
+ *                            also holds the executed-data accounting (see ExecutedDataBytes), and a vector of
+ *                            the wrong size, or an empty one, charges every input as not followed. nullptr
+ *                            leaves out the executed-data accounting altogether (the static count).
+ * @param[out] untraceable    Set if the model behind a trace failed for some input.
+ * @param[out] executed_bytes Set to how many of the counted bytes the executed-data accounting added (0 without traces).
+ */
+std::pair<size_t, size_t> DatacarrierBytes(const CTransaction& tx, const CCoinsViewCache& view, const std::vector<VerifiedKeys>* verified_keys = nullptr, std::vector<DatacarrierInputCache>* input_cache = nullptr,
+                                           const std::vector<InputTrace>* traces = nullptr, bool* untraceable = nullptr, size_t* executed_bytes = nullptr);
 
 int32_t CalculateExtraTxWeight(const CTransaction& tx, const CCoinsViewCache& view, const unsigned int weight_per_data_byte);
 

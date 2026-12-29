@@ -18,6 +18,7 @@
 #include <kernel/chainstatemanager_opts.h>
 #include <kernel/cs_main.h> // IWYU pragma: export
 #include <node/blockstorage.h>
+#include <policy/executed_data.h>
 #include <policy/feerate.h>
 #include <policy/packages.h>
 #include <policy/policy.h>
@@ -363,10 +364,16 @@ private:
     bool cacheStore;
     PrecomputedTransactionData *txdata;
     SignatureCache* m_signature_cache;
+    /** Where to note the keys a signature verified against, or nullptr to note nothing. Policy checks only. */
+    VerifiedKeys* m_verified_keys;
+    /** Where to keep the ordered signature checks, or nullptr to keep none. Only used together with m_verified_keys. */
+    SigCheckLog* m_sig_check_log;
+    /** Where to put what the executed-data tracer found, or nullptr to trace nothing. Needs m_sig_check_log. */
+    InputTrace* m_trace;
 
 public:
-    CScriptCheck(const CTxOut& outIn, const CTransaction& txToIn, SignatureCache& signature_cache, unsigned int nInIn, unsigned int nFlagsIn, bool cacheIn, PrecomputedTransactionData* txdataIn) :
-        m_tx_out(outIn), ptxTo(&txToIn), nIn(nInIn), nFlags(nFlagsIn), cacheStore(cacheIn), txdata(txdataIn), m_signature_cache(&signature_cache) { }
+    CScriptCheck(const CTxOut& outIn, const CTransaction& txToIn, SignatureCache& signature_cache, unsigned int nInIn, unsigned int nFlagsIn, bool cacheIn, PrecomputedTransactionData* txdataIn, VerifiedKeys* verified_keys = nullptr, SigCheckLog* sig_check_log = nullptr, InputTrace* trace = nullptr) :
+        m_tx_out(outIn), ptxTo(&txToIn), nIn(nInIn), nFlags(nFlagsIn), cacheStore(cacheIn), txdata(txdataIn), m_signature_cache(&signature_cache), m_verified_keys(verified_keys), m_sig_check_log(sig_check_log), m_trace(trace) { }
 
     CScriptCheck(const CScriptCheck&) = delete;
     CScriptCheck& operator=(const CScriptCheck&) = delete;
@@ -466,7 +473,8 @@ enum class FlushStateMode {
     NONE,
     IF_NEEDED,
     PERIODIC,
-    ALWAYS
+    ALWAYS,
+    FORCE_SYNC, //!< Write block data, index and coins while retaining the coins cache.
 };
 
 /**
@@ -559,6 +567,9 @@ protected:
 
     //! Cached result of LookupBlockIndex(*m_from_snapshot_blockhash)
     const CBlockIndex* m_cached_snapshot_base GUARDED_BY(::cs_main) {nullptr};
+
+    //! True after startup has reconciled the active chainstate with revalidation deployments.
+    bool m_chainstate_revalidation_complete GUARDED_BY(::cs_main) {false};
 
 public:
     //! Reference to a BlockManager instance which itself is shared across all
@@ -796,6 +807,16 @@ public:
         EXCLUSIVE_LOCKS_REQUIRED(!m_chainstate_mutex)
         LOCKS_EXCLUDED(::cs_main);
 
+    /**
+     * Rewind the active chainstate to the last block known to have been
+     * connected under every named chainstate revalidation deployment, so
+     * ActivateBestChain can reconnect unchecked blocks through current
+     * ConnectBlock rules.
+     */
+    [[nodiscard]] bool RewindForChainstateRevalidation(bilingual_str& error)
+        EXCLUSIVE_LOCKS_REQUIRED(!m_chainstate_mutex)
+        LOCKS_EXCLUDED(::cs_main);
+
     /** Ensures we have a genesis block in the block tree, possibly writing one to disk. */
     bool LoadGenesisBlock();
 
@@ -831,6 +852,7 @@ public:
 private:
     bool ActivateBestChainStep(BlockValidationState& state, CBlockIndex* pindexMostWork, const std::shared_ptr<const CBlock>& pblock, bool& fInvalidFound, ConnectTrace& connectTrace) EXCLUSIVE_LOCKS_REQUIRED(cs_main, m_mempool->cs);
     bool ConnectTip(BlockValidationState& state, CBlockIndex* pindexNew, const std::shared_ptr<const CBlock>& pblock, ConnectTrace& connectTrace, DisconnectedBlockTransactions& disconnectpool) EXCLUSIVE_LOCKS_REQUIRED(cs_main, m_mempool->cs);
+    [[nodiscard]] bool UpdateChainstateRevalidationMarkers(BlockValidationState& state) EXCLUSIVE_LOCKS_REQUIRED(::cs_main);
 
     void InvalidBlockFound(CBlockIndex* pindex, const BlockValidationState& state) EXCLUSIVE_LOCKS_REQUIRED(cs_main);
     CBlockIndex* FindMostWorkChain() EXCLUSIVE_LOCKS_REQUIRED(cs_main);

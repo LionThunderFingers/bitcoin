@@ -2597,8 +2597,15 @@ util::Result<void> CWallet::RemoveTxs(WalletBatch& batch, std::vector<uint256>& 
         for (const auto& it : erased_txs) {
             const uint256 hash{it->first};
             wtxOrdered.erase(it->second.m_it_wtxOrdered);
-            for (const auto& txin : it->second.tx->vin)
-                mapTxSpends.erase(txin.prevout);
+            for (const auto& txin : it->second.tx->vin) {
+                auto range = mapTxSpends.equal_range(txin.prevout);
+                for (auto iter = range.first; iter != range.second; ++iter) {
+                    if (iter->second == hash) {
+                        mapTxSpends.erase(iter);
+                        break;
+                    }
+                }
+            }
             mapWallet.erase(it);
             NotifyTransactionChanged(hash, CT_DELETED);
         }
@@ -3646,7 +3653,12 @@ int CWallet::GetTxBlocksToMaturity(const CWalletTx& wtx) const
     }
     int chain_depth = GetTxDepthInMainChain(wtx);
     assert(chain_depth >= 0); // coinbase tx should not be conflicted
-    return std::max(0, (COINBASE_MATURITY+1) - chain_depth);
+    const int max_maturity{HaveChain() ? chain().maxCoinbaseMaturity() : COINBASE_MATURITY};
+    // Retain the extra-confirmation margin, but avoid taking cs_main for old rewards.
+    if (chain_depth > max_maturity) return 0;
+    const auto* confirmed{wtx.state<TxStateConfirmed>()};
+    const int maturity{HaveChain() ? chain().coinbaseMaturity(confirmed ? confirmed->confirmed_block_hash : uint256{}) : COINBASE_MATURITY};
+    return std::max(0, (maturity + 1) - chain_depth);
 }
 
 bool CWallet::IsTxImmatureCoinBase(const CWalletTx& wtx) const

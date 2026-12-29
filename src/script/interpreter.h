@@ -153,10 +153,18 @@ enum : uint32_t {
 
     // Enforce MAX_SCRIPT_ELEMENT_SIZE_REDUCED instead of MAX_SCRIPT_ELEMENT_SIZE
     // The P2SH redeemScript push is exempted
+    // It is enforced on the annex as well
+    // NOTE: more RDTS flags after SIGHASH_UNIFIED
+    SCRIPT_VERIFY_REDUCED_ELEMENT_SIZE = (1U << 21),
+
     // Taproot control blocks are limited to TAPROOT_CONTROL_MAX_SIZE_REDUCED
+    SCRIPT_VERIFY_REDUCED_CONTROL_BLOCK = (1U << 23),
+
     // Taproot annex is also invalid
-    // OP_IF is also forbidden inside Tapscript
-    SCRIPT_VERIFY_REDUCED_DATA = (1U << 21),
+    SCRIPT_VERIFY_BAN_ANNEX = (1U << 24),
+
+    // OP_IF is forbidden inside Tapscript
+    SCRIPT_VERIFY_BAN_OPIF = (1U << 25),
 
     // Accept the hardfork signature hash, opted into per signature by
     // SIGHASH_UNIFIED. Removes CVE-2013-2292 and CVE-2020-14199 for the inputs
@@ -178,8 +186,27 @@ enum : uint32_t {
     SCRIPT_VERIFY_END_MARKER
 };
 
+static constexpr unsigned int REDUCED_DATA_VERIFY_FLAGS{0
+    | SCRIPT_VERIFY_REDUCED_ELEMENT_SIZE
+    | SCRIPT_VERIFY_REDUCED_CONTROL_BLOCK
+    | SCRIPT_VERIFY_BAN_ANNEX
+    | SCRIPT_VERIFY_BAN_OPIF
+};
+
+static constexpr unsigned int REDUCED_DATA_STANDARD_VERIFY_FLAGS{0
+    | SCRIPT_VERIFY_REDUCED_ELEMENT_SIZE
+    | SCRIPT_VERIFY_REDUCED_CONTROL_BLOCK
+    | SCRIPT_VERIFY_BAN_ANNEX
+    | SCRIPT_VERIFY_BAN_OPIF
+    | SCRIPT_VERIFY_DISCOURAGE_UPGRADABLE_WITNESS_PROGRAM
+    | SCRIPT_VERIFY_DISCOURAGE_UPGRADABLE_TAPROOT_VERSION
+    | SCRIPT_VERIFY_DISCOURAGE_OP_SUCCESS
+};
+
 static constexpr unsigned int REDUCED_DATA_MANDATORY_VERIFY_FLAGS{0
-    | SCRIPT_VERIFY_REDUCED_DATA
+    | SCRIPT_VERIFY_REDUCED_ELEMENT_SIZE
+    | SCRIPT_VERIFY_REDUCED_CONTROL_BLOCK
+    | SCRIPT_VERIFY_BAN_OPIF
     | SCRIPT_VERIFY_DISCOURAGE_UPGRADABLE_WITNESS_PROGRAM
     | SCRIPT_VERIFY_DISCOURAGE_UPGRADABLE_TAPROOT_VERSION
     | SCRIPT_VERIFY_DISCOURAGE_OP_SUCCESS
@@ -316,9 +343,61 @@ public:
 template <class T>
 uint256 SignatureHash(const CScript& scriptCode, const T& txTo, unsigned int nIn, int32_t nHashType, const CAmount& amount, SigVersion sigversion, const PrecomputedTransactionData* cache = nullptr, SigHashCache* sighash_cache = nullptr);
 
+/** Which part of the spend an interpreter run belongs to. */
+enum class ScriptRunKind {
+    SCRIPTSIG,         //!< the scriptSig (a plain EvalScript call also reports this until told otherwise)
+    SCRIPTPUBKEY,      //!< the scriptPubKey of the output being spent
+    REDEEMSCRIPT,      //!< the P2SH redeemScript
+    WITNESS_V0_SCRIPT, //!< the P2WSH witnessScript
+    WITNESS_V0_KEYHASH,//!< the script implied by a P2WPKH program
+    TAPSCRIPT,         //!< a tapscript leaf
+};
+
+/**
+ * Read-only view of what the interpreter does, for policy code that wants to account for
+ * executed data. It never changes a result, an error or a stack, and the interpreter never
+ * reads anything back from it.
+ *
+ * It is reached through BaseSignatureChecker::GetObserver(), which returns nullptr for every
+ * checker except the one policy code builds in MemPoolAccept::PolicyScriptChecks. Consensus
+ * and block validation therefore never see an observer, and the cost there is one pointer
+ * test per opcode.
+ *
+ * The call order for one input is: SetRunKind (and the P2SH/key path notifications) around
+ * the VerifyScript steps; per EvalScript run BeginRun, then BeforeOp/AfterOp for every opcode
+ * that is executed or is flow control, then EndRun if the run succeeded. A run that fails
+ * simply stops, so AfterOp is never called for an opcode that raised an error.
+ */
+class ScriptObserver
+{
+public:
+    virtual ~ScriptObserver() = default;
+    /** The next EvalScript call (or witness run) is of this kind. */
+    virtual void SetRunKind(ScriptRunKind kind) {}
+    /** An interpreter run starts. stack is the stack it starts with. */
+    virtual void BeginRun(const CScript& script, SigVersion sigversion, unsigned int flags, const std::vector<std::vector<unsigned char>>& stack) {}
+    /** Before an opcode runs. start is its offset in the script, end the offset after it
+     *  (including any push data), push_data the value a push opcode pushes. exec is false for
+     *  flow control inside an untaken branch. Pre-state views of both stacks. */
+    virtual void BeforeOp(opcodetype opcode, size_t start, size_t end, const std::vector<unsigned char>& push_data, bool exec, const std::vector<std::vector<unsigned char>>& stack, const std::vector<std::vector<unsigned char>>& altstack) {}
+    /** After the same opcode succeeded. Post-state views of both stacks. */
+    virtual void AfterOp(const std::vector<std::vector<unsigned char>>& stack, const std::vector<std::vector<unsigned char>>& altstack) {}
+    /** The run finished without error; stack is its final stack. */
+    virtual void EndRun(const std::vector<std::vector<unsigned char>>& stack) {}
+    /** VerifyScript copied the stack after the scriptSig (P2SH). */
+    virtual void P2SHStackCopied() {}
+    /** VerifyScript restored that stack and popped the redeemScript. */
+    virtual void P2SHRedeemScriptPopped() {}
+    /** A taproot key path spend was verified; sig is the single witness item. */
+    virtual void TaprootKeyPathSpend(const std::vector<unsigned char>& sig) {}
+};
+
 class BaseSignatureChecker
 {
 public:
+    /** The observer for this execution, if any. Only policy code sets one up; see ScriptObserver. */
+    virtual ScriptObserver* GetObserver() const { return nullptr; }
+
     /** sighash_rules comes from SCRIPT_VERIFY_UNIFIED_SIGHASH at the call site, so the
      *  script flags are the only thing that decides which signature hash
      *  applies. Checkers must not carry their own copy of that decision. */
@@ -425,6 +504,90 @@ public:
     bool CheckSequence(const CScriptNum& nSequence) const override
     {
         return m_checker.CheckSequence(nSequence);
+    }
+    ScriptObserver* GetObserver() const override
+    {
+        return m_checker.GetObserver();
+    }
+};
+
+/** One call the interpreter made to the signature checker. */
+struct SigCheckCall {
+    std::vector<unsigned char> sig;
+    std::vector<unsigned char> key;
+    //! What the checker answered.
+    bool ok;
+};
+
+/**
+ * Every signature check one input made, in the order it made them. A CHECKSIG makes at most one
+ * call and a CHECKMULTISIG one per signature-and-key pair it tries; an empty signature in a
+ * pre-tapscript script is still a call, and answers false.
+ */
+struct SigCheckLog {
+    //! Calls kept per input. A script that makes more than this is not followed any further.
+    static constexpr size_t MAX_CALLS{4096};
+    std::vector<SigCheckCall> calls;
+    //! Set once MAX_CALLS was exceeded. The log is then incomplete and must not be relied on.
+    bool overflow{false};
+};
+
+/**
+ * Observes which public keys a non-empty signature verified against, and changes nothing else.
+ *
+ * Every result is passed through untouched. It only ever sees keys whose signature the wrapped
+ * checker accepted, and an empty signature is never accepted, so a key lands in the set only if a
+ * real signature was checked against exactly those bytes during this execution. Wrap the
+ * outermost checker, so a signature-cache hit in the one beneath still records. The signature hash
+ * rules are passed on as given, so a signature accepted under either set of rules is recorded.
+ *
+ * If given a log it also keeps every call, accepted or not, in order. If given an observer it is
+ * the one the interpreter finds through GetObserver().
+ *
+ * For policy use only. Consensus code must never be handed one: it has no effect on validity, but
+ * there is nothing for it to do there either.
+ */
+class KeyRecordingSignatureChecker : public DeferringSignatureChecker
+{
+    VerifiedKeys& m_keys;
+    SigCheckLog* const m_log;
+    ScriptObserver* const m_observer;
+
+    void Record(Span<const unsigned char> key) const
+    {
+        // Past the cap further keys go unrecorded, which can only make a spend look less proven.
+        if (m_keys.size() < MAX_PUBKEYS_PER_MULTI_A) m_keys.emplace(key.begin(), key.end());
+    }
+
+    void Log(Span<const unsigned char> sig, Span<const unsigned char> key, bool ok) const
+    {
+        if (!m_log || m_log->overflow) return;
+        if (m_log->calls.size() >= SigCheckLog::MAX_CALLS) {
+            m_log->overflow = true;
+            return;
+        }
+        m_log->calls.push_back(SigCheckCall{std::vector<unsigned char>(sig.begin(), sig.end()), std::vector<unsigned char>(key.begin(), key.end()), ok});
+    }
+
+public:
+    KeyRecordingSignatureChecker(const BaseSignatureChecker& checker, VerifiedKeys& keys, SigCheckLog* log = nullptr, ScriptObserver* observer = nullptr) : DeferringSignatureChecker(checker), m_keys(keys), m_log(log), m_observer(observer) {}
+
+    ScriptObserver* GetObserver() const override { return m_observer; }
+
+    bool CheckECDSASignature(const std::vector<unsigned char>& scriptSig, const std::vector<unsigned char>& vchPubKey, const CScript& scriptCode, SigVersion sigversion, SighashRules sighash_rules = SighashRules::LEGACY) const override
+    {
+        const bool ok{DeferringSignatureChecker::CheckECDSASignature(scriptSig, vchPubKey, scriptCode, sigversion, sighash_rules)};
+        Log(scriptSig, vchPubKey, ok);
+        if (ok) Record(vchPubKey);
+        return ok;
+    }
+
+    bool CheckSchnorrSignature(Span<const unsigned char> sig, Span<const unsigned char> pubkey, SigVersion sigversion, ScriptExecutionData& execdata, ScriptError* serror = nullptr, SighashRules sighash_rules = SighashRules::LEGACY) const override
+    {
+        const bool ok{DeferringSignatureChecker::CheckSchnorrSignature(sig, pubkey, sigversion, execdata, serror, sighash_rules)};
+        Log(sig, pubkey, ok);
+        if (ok) Record(pubkey);
+        return ok;
     }
 };
 
